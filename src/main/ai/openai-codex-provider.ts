@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import type { Usage, ThreadEvent } from "@openai/codex-sdk";
-import { detectCodexBinary } from "../config/first-run";
+import { defaultCodexBinaryRoots, findCodexBinary } from "../config/codex-binary";
 import {
   ModelProviderUnavailableError,
   type GenerateStructuredRequest,
@@ -56,14 +56,20 @@ export class OpenAICodexProvider implements ModelProvider {
 
   private readonly codexPathOverride: string | undefined;
 
-  constructor(private readonly sandboxDirectory: string) {
+  /** @param options.codexBinaryPath Explicit path saved in app settings. A
+   *  missing or stale path falls back to host-neutral auto-detection; the
+   *  standalone runtime process has no Electron `app` to query. */
+  constructor(private readonly sandboxDirectory: string, options: { codexBinaryPath?: string | null } = {}) {
     fs.mkdirSync(sandboxDirectory, { recursive: true });
     // The SDK resolves the bundled codex.exe through require.resolve, which
     // returns an app.asar path for unpacked binaries. child_process.spawn
     // cannot execute files at an asar path (Electron only redirects execFile),
     // so pass the real app.asar.unpacked path explicitly.
-    const detected = detectCodexBinary();
-    this.codexPathOverride = detected.ok && detected.binaryPath ? detected.binaryPath : undefined;
+    const configured = options.codexBinaryPath?.trim();
+    const detected = configured && fs.existsSync(configured)
+      ? configured
+      : findCodexBinary(defaultCodexBinaryRoots());
+    this.codexPathOverride = detected || undefined;
   }
 
   async generateStructured<T>(request: GenerateStructuredRequest<T>): Promise<GenerateStructuredResult<T>> {

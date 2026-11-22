@@ -19,6 +19,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { app } from "electron";
 import type { AppSettings, CodexStatus } from "../../shared/contracts";
+import { findCodexBinary } from "./codex-binary";
 
 const SCHEMA_VERSION = 1 as const;
 const SETTINGS_FILE_NAME = "app-settings.json";
@@ -160,105 +161,16 @@ export function resolveAgentWorkspaceDir(candidate: string): {
   return { ok: true, path: resolved };
 }
 
-function codexCandidatePaths(): string[] {
-  const paths: string[] = [];
-  // 1. Inside the unpacked asar: app.asar.unpacked/node_modules/@openai/codex-win32-x64/...
-  //    The unpacked path is reachable as `<resourcesPath>/app.asar.unpacked/...`.
-  // 2. In dev, modules live at <projectRoot>/node_modules/@openai/codex-win32-x64/...
-  const platformTriple = "x86_64-pc-windows-msvc";
-  const exeName = "codex.exe";
-  if (process.resourcesPath) {
-    const unpacked = path.join(process.resourcesPath, "app.asar.unpacked");
-    paths.push(
-      path.join(
-        unpacked,
-        "node_modules",
-        "@openai",
-        "codex-win32-x64",
-        "vendor",
-        platformTriple,
-        "bin",
-        exeName
-      )
-    );
-    // npm may place the platform package below @openai/codex when the
-    // application is packaged, even though it is hoisted to @openai in the
-    // development tree. electron-builder preserves that nested layout.
-    paths.push(
-      path.join(
-        unpacked,
-        "node_modules",
-        "@openai",
-        "codex",
-        "node_modules",
-        "@openai",
-        "codex-win32-x64",
-        "vendor",
-        platformTriple,
-        "bin",
-        exeName
-      )
-    );
-    paths.push(
-      path.join(
-        unpacked,
-        "node_modules",
-        "@openai",
-        "codex-sdk",
-        "node_modules",
-        "@openai",
-        "codex",
-        "node_modules",
-        "@openai",
-        "codex-win32-x64",
-        "vendor",
-        platformTriple,
-        "bin",
-        exeName
-      )
-    );
-  }
-  paths.push(
-    path.join(
-      app.getAppPath(),
-      "node_modules",
-      "@openai",
-      "codex-win32-x64",
-      "vendor",
-      platformTriple,
-      "bin",
-      exeName
-    )
-  );
-  // Fallback to the dev tree, which is where app.getAppPath() points when
-  // running `electron .` from the project root.
-  paths.push(
-    path.join(
-      projectRootNodeModules(),
-      "@openai",
-      "codex-win32-x64",
-      "vendor",
-      platformTriple,
-      "bin",
-      exeName
-    )
-  );
-  return paths;
-}
-
-function projectRootNodeModules(): string {
-  // In dev (electron .) app.getAppPath() points to the project root, so
-  // node_modules/ is right next to it. In production we may not reach this
-  // branch, but listing it keeps the function exhaustive.
-  return path.join(app.getAppPath(), "node_modules");
-}
-
+/** Desktop entry point: Electron supplies app.getAppPath()/resourcesPath, while
+ *  candidate path resolution is shared with the standalone runtime process,
+ *  which has no Electron `app` to query. */
 export function detectCodexBinary(): CodexStatus {
-  for (const candidate of codexCandidatePaths()) {
-    if (fs.existsSync(candidate)) {
-      return { ok: true, binaryPath: candidate, authenticated: false };
-    }
-  }
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const binaryPath = findCodexBinary({
+    appRoots: [app.getAppPath()],
+    resourcesRoots: resourcesPath ? [resourcesPath] : []
+  });
+  if (binaryPath) return { ok: true, binaryPath, authenticated: false };
   return {
     ok: false,
     binaryPath: null,
