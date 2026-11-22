@@ -35,3 +35,6 @@ build/*
 release-security-check*/
 .claude/
 assets/skills/tech-video-creator/examples/*
+integrations/deepseek-harness/runtime-lib/
+.tmp-test/
+!integrations/deepseek-harness/cordis.patch.yml

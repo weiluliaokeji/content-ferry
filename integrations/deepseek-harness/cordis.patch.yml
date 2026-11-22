@@ -1,0 +1,3 @@
+- insert:
+    - id: contentferry
+      name: '@contentferry/deepseek-harness-plugin'

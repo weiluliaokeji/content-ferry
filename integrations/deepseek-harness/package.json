@@ -1,0 +1,49 @@
+{
+  "name": "@contentferry/deepseek-harness-plugin",
+  "version": "0.1.0",
+  "description": "在 DeepSeek Harness 中连接文渡文章库与本地运行时",
+  "license": "MIT",
+  "type": "module",
+  "icon": "./icon.png",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.png"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "external-browser.js",
+    "wechat-manual-publishing.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.png",
+    "runtime-lib/package.json",
+    "runtime-lib/**/*.js"
+  ],
+  "engines": {
+    "dsh": "^0.2.1-rc.2"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^0.2.1-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.2.1-rc.2",
+    "@deepseek-ai/dsh-settings": "^0.2.1-rc.2",
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.1-rc.2",
+    "@deepseek-ai/schemastery": "^0.2.1-rc.2"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "better-sqlite3": "^12.4.1",
+    "fastify": "^5.12.7",
+    "zod": "^4.1.5"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}
