@@ -47,10 +47,12 @@ import type { ImageSearchHistoryRepository } from "../content/image-search-histo
 import type { ImageCandidateReviewService } from "../ai/image-candidate-review-service";
 import type { DraftImageCurationService } from "../ai/draft-image-curation-service";
 import type { AwenConversationService } from "../ai/awen-conversation-service";
+import type { RuntimeSettingsPort } from "../runtime/runtime-settings";
 
 /** 组装本地 API 服务所需的所有依赖，供各路由模块解构使用。 */
 export interface ServerContext {
   server: FastifyInstance;
+  runtimeSettings: RuntimeSettingsPort;
   startedAt: string;
   logFilePath?: string;
   csdnBrowserConfirm?: (jobId: string) => Promise<CsdnBrowserConfirmResult | null>;

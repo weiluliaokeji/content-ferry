@@ -1,0 +1,12 @@
+{
+  "hostPlugin": {
+    "moduleFormat": "esm",
+    "entryExport": "apply",
+    "toolRegistration": "ctx.tools.register(defineTool(...))"
+  },
+  "clientExtension": {
+    "packageSubpath": "./client",
+    "metadataKey": "dsh.client",
+    "platform": "web"
+  }
+}

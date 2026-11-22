@@ -1,6 +1,7 @@
 import path from "node:path";
 import { app, BrowserWindow, dialog, nativeImage, shell } from "electron";
 import { state } from "./state";
+import { isTrustedRendererUrl as checkTrustedRendererUrl } from "./renderer-url-policy";
 
 // 窗口管理与应用退出逻辑（自 index.ts 拆分）
 
@@ -35,6 +36,11 @@ export function shutdownAndExit(exitCode = 0): Promise<void> {
 export function createWenduWindowIcon() {
   const iconName = process.platform === "win32" ? "wendu-icon.ico" : "wendu-icon.png";
   return nativeImage.createFromPath(path.join(app.getAppPath(), "assets", iconName));
+}
+
+/** Accept only the configured dev renderer or the packaged renderer entry file. */
+export function isTrustedRendererUrl(candidate: string): boolean {
+  return checkTrustedRendererUrl(candidate, process.env.CONTENTFERRY_DEV_SERVER_URL, path.join(app.getAppPath(), "dist", "renderer", "index.html"));
 }
 
 export async function createMainWindow(): Promise<void> {
@@ -85,6 +91,10 @@ export async function createMainWindow(): Promise<void> {
       void shell.openExternal(url);
     }
     return { action: "deny" };
+  });
+
+  window.webContents.on("will-navigate", (event, navigationUrl) => {
+    if (!isTrustedRendererUrl(navigationUrl)) event.preventDefault();
   });
 
   window.on("closed", () => {

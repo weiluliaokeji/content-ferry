@@ -31,7 +31,7 @@ import { ProxyAgent, fetch as undiciFetch } from "undici";
 import { createHash, randomUUID } from "node:crypto";
 import type { ResearchDepth, ResearchExecution, ResearchSearchAttempt } from "../../shared/research-state";
 import type { ResearchEvidence, ResearchEvidenceSnapshot } from "../../shared/research-evidence";
-import { loadAppSettings } from "../config/first-run";
+import type { AppSettings } from "../../shared/contracts";
 
 const RESEARCH_ROUNDS_BY_DEPTH: Record<ResearchDepth, number> = { quick: 1, balanced: 3, deep: 5 };
 type AuditMeta = { task: string; skillId: string; prompt: string; provider?: string; model?: string; correlationId?: string; retrieval?: { rounds: number; sources: number; provider: string | null } | null };
@@ -44,7 +44,11 @@ export class ConfiguredModelProvider implements ModelProvider {
     private readonly skills: SkillRegistry,
     private readonly codexProvider: ModelProvider,
     private readonly auditLog?: AiAuditLog,
-    private readonly webSearch?: WebSearchClient
+    private readonly webSearch?: WebSearchClient,
+    private readonly getSettings: () => Pick<AppSettings, "imageReviewMode" | "imageReviewProvider"> = () => ({
+      imageReviewMode: "disabled",
+      imageReviewProvider: null
+    })
   ) {
     this.researchTools = new ToolRunner([{
       id: "web_search",
@@ -155,7 +159,7 @@ export class ConfiguredModelProvider implements ModelProvider {
   }
 
   async reviewImage<T>(request: ReviewImageRequest<T>): Promise<GenerateStructuredResult<T>> {
-    const settings = loadAppSettings();
+    const settings = this.getSettings();
     if (settings.imageReviewMode === "disabled") {
       throw new ModelProviderUnavailableError("图片视觉初审尚未启用，请先在“技能与模型”中配置。");
     }

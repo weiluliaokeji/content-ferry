@@ -5,6 +5,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { buildServer as buildServerImpl } from "./create-server";
+import { createElectronRuntimeSettings } from "../runtime/electron-runtime-settings";
 import { openInMemoryDatabase, type AppDatabase } from "../db/database";
 import type { CredentialVault } from "../security/credential-vault";
 import type { GenerateMarkdownStreamRequest, GenerateStructuredRequest, GenerateStructuredResult, ModelProvider, ReviewImageRequest, WebResearchOptions } from "../ai/model-provider";
@@ -102,6 +103,8 @@ function addDraftCoverageForTest(request: GenerateStructuredRequest<unknown>, ra
 type BuildServerArgs = Parameters<typeof buildServerImpl>;
 
 function buildServer(...args: BuildServerArgs) {
+  const options = args[5] ?? {};
+  args[5] = { ...options, runtimeSettings: options.runtimeSettings ?? createElectronRuntimeSettings() };
   const provider = args[3];
   if (provider) {
     args[3] = new Proxy(provider, {
@@ -2665,6 +2668,36 @@ describe("local API scaffold", () => {
     expect(saved.json().profile).toMatchObject({ positioning: "面向技术从业者的 AI 与效率工具内容", regularColumns: "工具实测、工作流拆解" });
   });
 
+  it("persists browser-collected category settings through the shared API", async () => {
+    server = createTestServer();
+    const cnblogs = await server.inject({ method: "POST", url: "/api/media-accounts", payload: {
+      platform: "cnblogs", displayName: "分类缓存博客"
+    } });
+    const savedCnblogs = await server.inject({
+      method: "PUT", url: `/api/media-accounts/${cnblogs.json().id}/cnblogs-options`,
+      payload: { categories: ["工程实践"], tags: ["AI"] }
+    });
+    expect(savedCnblogs.statusCode).toBe(204);
+
+    const fiftyone = await server.inject({ method: "POST", url: "/api/media-accounts", payload: {
+      platform: "51cto", displayName: "分类缓存 51CTO"
+    } });
+    const savedFiftyone = await server.inject({
+      method: "PUT", url: `/api/media-accounts/${fiftyone.json().id}/fiftyone-cto-options`,
+      payload: {
+        pidOptions: [{ value: "176", label: "后端" }],
+        cateOptions: [{ value: "200", label: "Java" }],
+        cateOptionsByPid: { "176": [{ value: "200", label: "Java" }] }
+      }
+    });
+    expect(savedFiftyone.statusCode).toBe(204);
+    const accounts = (await server.inject({ method: "GET", url: "/api/media-accounts" })).json().items as Array<Record<string, unknown>>;
+    expect(accounts.find((item) => item.id === fiftyone.json().id)).toMatchObject({
+      fiftyoneCtoPidOptions: [{ value: "176", label: "后端" }],
+      fiftyoneCtoCateOptionsByPid: { "176": [{ value: "200", label: "Java" }] }
+    });
+  });
+
   it("shows account-attributed article samples and saves explicit completed-article selections", async () => {
     server = createTestServer();
     const sourceDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-account-style-api-"));
@@ -2751,6 +2784,25 @@ describe("local API scaffold", () => {
     expect(state.json()).toMatchObject({ active: { versionNumber: 1 }, versions: [{ versionNumber: 1 }], pendingProposal: null });
     const accountsResponse = await server.inject({ method: "GET", url: "/api/media-accounts" });
     expect(accountsResponse.json().items[0].profile.writingStyle).toBe("手动写作风格");
+  });
+
+  it("previews a candidate article directory without saving it or modifying its files", async () => {
+    server = createTestServer();
+    const sourceDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-candidate-preview-"));
+    temporaryDirectories.push(sourceDirectory);
+    const articleDirectory = path.join(sourceDirectory, "posts", "候选文章");
+    fs.mkdirSync(articleDirectory, { recursive: true });
+    const articleFile = path.join(articleDirectory, "index.md");
+    const originalMarkdown = "---\ntitle: 候选文章\n---\n\n正文保持不变。";
+    fs.writeFileSync(articleFile, originalMarkdown, "utf8");
+    const originalConfig = await server.inject({ method: "GET", url: "/api/content-source" });
+    expect(originalConfig.statusCode).toBe(200);
+
+    const preview = await server.inject({ method: "POST", url: "/api/content-source/preview-candidate", payload: { rootPath: sourceDirectory } });
+    expect(preview.statusCode).toBe(200);
+    expect(preview.json()).toMatchObject({ articleCount: 1, items: [{ relativePath: "posts/候选文章/index.md", title: "候选文章" }] });
+    expect((await server.inject({ method: "GET", url: "/api/content-source" })).json()).toEqual(originalConfig.json());
+    expect(fs.readFileSync(articleFile, "utf8")).toBe(originalMarkdown);
   });
 
   it("only previews an existing article directory without modifying its files", async () => {
@@ -3629,20 +3681,28 @@ describe("local API scaffold", () => {
       expect(draft.json()).toMatchObject({ draftMediaId: "draft-media-id", status: "draft_ready", isAiGenerated: true });
       const draftEvents = await server.inject({ method: "GET", url: `/api/publish-lifecycle/jobs/${draft.json().id}/events` });
       expect(draftEvents.statusCode).toBe(200);
-      expect(draftEvents.json()).toMatchObject({
-        status: "ready",
-        events: [expect.objectContaining({ newStatus: "ready", source: "system" })]
-      });
+      expect(draftEvents.json().status).toBe("ready");
+      expect(draftEvents.json().events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ newStatus: "preparing", source: "system" }),
+        expect.objectContaining({ newStatus: "ready", source: "system" })
+      ]));
       const submitted = await server.inject({ method: "POST", url: `/api/integrations/wechat/jobs/${draft.json().id}/submit`, payload: { mode: "publish" } });
       expect(submitted.json()).toMatchObject({ publishId: "publish-id-1", status: "submitted", mode: "publish" });
       const submittedEvents = await server.inject({ method: "GET", url: `/api/publish-lifecycle/jobs/${draft.json().id}/events` });
       expect(submittedEvents.json().events).toEqual(expect.arrayContaining([
-        expect.objectContaining({ previousStatus: "ready", newStatus: "submitting", source: "system" })
+        expect.objectContaining({ previousStatus: "ready", newStatus: "needs_manual_reconciliation", source: "system" }),
+        expect.objectContaining({ previousStatus: "needs_manual_reconciliation", newStatus: "submitting", source: "system" })
       ]));
-      const corrected = await server.inject({
+      const missingCorrectionConfirmation = await server.inject({
         method: "PATCH",
         url: `/api/integrations/wechat/jobs/${draft.json().id}/status`,
         payload: { status: "published", reason: "已在公众号后台核实发布成功" }
+      });
+      expect(missingCorrectionConfirmation.statusCode).toBe(400);
+      const corrected = await server.inject({
+        method: "PATCH",
+        url: `/api/integrations/wechat/jobs/${draft.json().id}/status`,
+        payload: { confirmed: true, status: "published", reason: "已在公众号后台核实发布成功" }
       });
       expect(corrected.statusCode).toBe(200);
       expect(corrected.json()).toMatchObject({
@@ -3705,7 +3765,7 @@ describe("local API scaffold", () => {
       const manuallyPublishedDraft = await server.inject({
         method: "PATCH",
         url: `/api/integrations/wechat/jobs/${sourceDraft.json().id}/status`,
-        payload: { status: "published", reason: "已在微信公众号后台直接发布并核实" }
+        payload: { confirmed: true, status: "published", reason: "已在微信公众号后台直接发布并核实" }
       });
       expect(manuallyPublishedDraft.statusCode).toBe(200);
       expect(manuallyPublishedDraft.json()).toMatchObject({

@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { openDatabase, openInMemoryDatabase, initialiseDatabase, type AppDatabase } from "./database";
+import Database from "better-sqlite3";
+import { openDatabase, openInMemoryDatabase, initialiseDatabase, validateDatabaseInvariants, type AppDatabase } from "./database";
 import { AccountRepository } from "../accounts/account-repository";
 import { CONTENT_GENERATION_REVIEW_MIGRATION_VERSION } from "../content/content-generation-review-migration";
 import { CONTENT_GENERATION_REVIEW_REPAIR_ROUNDS_MIGRATION_VERSION } from "../content/content-generation-review-repair-rounds-migration";
@@ -11,6 +12,7 @@ import { CONTENT_BRIEF_DEPTH_PREFERENCE_MIGRATION_VERSION } from "../content/con
 import { ContentGenerationReviewRepository } from "../content/content-generation-review-repository";
 import { ContentBriefRepository } from "../content/content-brief-repository";
 import { ContentProjectRepository } from "../content/content-project-repository";
+import { ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION } from "../content/article-draft-candidate-migration";
 
 describe("article settings schema", () => {
   let database: AppDatabase | undefined;
@@ -22,6 +24,106 @@ describe("article settings schema", () => {
     const columns = database.connection.prepare("PRAGMA table_info(article_settings)").all() as Array<{ name: string }>;
     expect(columns.map((column) => column.name)).toContain("cover_prompt");
     expect(columns.map((column) => column.name)).toContain("is_ai_generated");
+  });
+});
+
+describe("database invariant validation", () => {
+  let database: AppDatabase | undefined;
+  let temporaryDirectory: string | undefined;
+
+  afterEach(() => {
+    database?.close();
+    if (temporaryDirectory) fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+    database = undefined;
+    temporaryDirectory = undefined;
+  });
+
+  it("rejects foreign-key violations instead of exposing inconsistent storage", () => {
+    database = openInMemoryDatabase();
+    const conn = database.connection;
+    conn.pragma("foreign_keys = OFF");
+    conn.exec(`CREATE TABLE invariant_parent (id TEXT PRIMARY KEY);
+      CREATE TABLE invariant_child (parent_id TEXT REFERENCES invariant_parent(id));
+      INSERT INTO invariant_child (parent_id) VALUES ('missing-parent');`);
+
+    expect(() => validateDatabaseInvariants(conn)).toThrow(/外键校验失败/u);
+  });
+
+  it("keeps a consistent pre-upgrade backup when startup rejects orphaned data", () => {
+    database = openInMemoryDatabase();
+    const conn = database.connection;
+    conn.pragma("foreign_keys = OFF");
+    conn.exec(`CREATE TABLE invariant_parent (id TEXT PRIMARY KEY);
+      CREATE TABLE invariant_child (parent_id TEXT REFERENCES invariant_parent(id));
+      INSERT INTO invariant_child (parent_id) VALUES ('missing-parent');
+      DROP TABLE article_draft_candidates;`);
+    conn.prepare("DELETE FROM schema_migrations WHERE version = ?").run(ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION);
+    temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-invariant-backup-"));
+    const databasePath = path.join(temporaryDirectory, "contentferry.db");
+    conn.prepare("VACUUM INTO ?").run(databasePath);
+    database.close();
+    database = undefined;
+
+    expect(() => openDatabase(temporaryDirectory!)).toThrow(/外键/u);
+    const backupDirectory = path.join(temporaryDirectory, "backups");
+    const backupFile = fs.readdirSync(backupDirectory).find((name) => name.endsWith(".db"));
+    expect(backupFile).toBeTruthy();
+    const backup = new Database(path.join(backupDirectory, backupFile!), { readonly: true });
+    expect(backup.prepare("SELECT parent_id FROM invariant_child").get()).toEqual({ parent_id: "missing-parent" });
+    backup.close();
+  });
+
+  it("refuses a database schema from a future runtime without modifying it", () => {
+    database = openInMemoryDatabase();
+    const conn = database.connection;
+    conn.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (999, ?)").run(new Date().toISOString());
+    temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-future-schema-"));
+    const databasePath = path.join(temporaryDirectory, "contentferry.db");
+    conn.prepare("VACUUM INTO ?").run(databasePath);
+    database.close();
+    database = undefined;
+
+    expect(() => openDatabase(temporaryDirectory!)).toThrow(/比当前程序支持的版本更新/u);
+    expect(fs.existsSync(path.join(temporaryDirectory, "backups"))).toBe(false);
+    const untouched = new Database(databasePath, { readonly: true });
+    expect(untouched.prepare("SELECT version FROM schema_migrations WHERE version = 999").get()).toBeTruthy();
+    untouched.close();
+  });
+
+  it("keeps the pre-upgrade backup when an ordered migration fails", () => {
+    database = openInMemoryDatabase();
+    const conn = database.connection;
+    conn.prepare("DELETE FROM schema_migrations WHERE version = ?").run(ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION);
+    temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-failed-migration-"));
+    const databasePath = path.join(temporaryDirectory, "contentferry.db");
+    conn.prepare("VACUUM INTO ?").run(databasePath);
+    database.close();
+    database = undefined;
+
+    expect(() => openDatabase(temporaryDirectory!)).toThrow(/already exists|已存在|exists/u);
+    const backupDirectory = path.join(temporaryDirectory, "backups");
+    const backupFile = fs.readdirSync(backupDirectory).find((name) => name.endsWith(".db"));
+    expect(backupFile).toBeTruthy();
+    const backup = new Database(path.join(backupDirectory, backupFile!), { readonly: true });
+    expect(backup.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'article_draft_candidates'").get()).toBeTruthy();
+    expect(backup.prepare("SELECT version FROM schema_migrations WHERE version = ?").get(ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION)).toBeUndefined();
+    backup.close();
+    const original = new Database(databasePath, { readonly: true });
+    expect(original.prepare("SELECT version FROM schema_migrations WHERE version = 14").get()).toBeTruthy();
+    expect(original.prepare("SELECT version FROM schema_migrations WHERE version = ?").get(ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION)).toBeUndefined();
+    original.close();
+  });
+
+  it("records every schema migration in order and reopens without another upgrade", () => {
+    temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-migration-ledger-"));
+    database = openDatabase(temporaryDirectory);
+    const versions = database.connection.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{ version: number }>;
+    expect(versions.map(({ version }) => version)).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
+    database.close();
+    database = openDatabase(temporaryDirectory);
+    const reopened = database.connection.prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{ version: number }>;
+    expect(reopened.map(({ version }) => version)).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
+    expect(fs.existsSync(path.join(temporaryDirectory, "backups"))).toBe(false);
   });
 });
 

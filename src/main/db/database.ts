@@ -15,11 +15,52 @@ import { CONTENT_BRIEF_DEPTH_PREFERENCE_MIGRATION_VERSION, migrateContentBriefDe
 import { ARTICLE_RESEARCH_LINK_MIGRATION_VERSION, migrateArticleResearchLinks } from "../content/article-research-link-migration";
 import { ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION, migrateArticleDraftCandidates } from "../content/article-draft-candidate-migration";
 
-const LATEST_SCHEMA_MIGRATION_VERSION = ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION;
+const LEGACY_SCHEMA_RECONCILIATION_MIGRATION_VERSION = 14;
+const LATEST_SCHEMA_MIGRATION_VERSION = LEGACY_SCHEMA_RECONCILIATION_MIGRATION_VERSION;
 
 export interface AppDatabase {
   connection: Database.Database;
   close(): void;
+}
+
+export interface DatabaseUpgradePreview {
+  databaseExists: boolean;
+  currentSchemaVersion: number;
+  targetSchemaVersion: number;
+  requiresUpgrade: boolean;
+  unsupportedFutureSchema: boolean;
+}
+
+/** Inspect an existing database without creating files, changing pragmas, or applying migrations. */
+export function inspectDatabaseUpgrade(dataDirectory: string): DatabaseUpgradePreview {
+  const databasePath = path.join(dataDirectory, "contentferry.db");
+  if (!fs.existsSync(databasePath) || fs.statSync(databasePath).size === 0) {
+    return {
+      databaseExists: false,
+      currentSchemaVersion: 0,
+      targetSchemaVersion: LATEST_SCHEMA_MIGRATION_VERSION,
+      requiresUpgrade: false,
+      unsupportedFutureSchema: false
+    };
+  }
+
+  const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+  try {
+    const hasLedger = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get());
+    const version = hasLedger
+      ? (db.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number }).version
+      : 0;
+    const unsupportedFutureSchema = version > LATEST_SCHEMA_MIGRATION_VERSION;
+    return {
+      databaseExists: true,
+      currentSchemaVersion: version,
+      targetSchemaVersion: LATEST_SCHEMA_MIGRATION_VERSION,
+      requiresUpgrade: !unsupportedFutureSchema && needsSchemaUpgrade(db),
+      unsupportedFutureSchema
+    };
+  } finally {
+    db.close();
+  }
 }
 
 export function openDatabase(dataDirectory: string): AppDatabase {
@@ -38,6 +79,7 @@ export function openDatabase(dataDirectory: string): AppDatabase {
       db.prepare("VACUUM INTO ?").run(backupPath);
     }
     initialiseDatabase(db);
+    validateDatabaseInvariants(db);
     return { connection: db, close: () => db.close() };
   } catch (error) {
     db.close();
@@ -48,6 +90,7 @@ export function openDatabase(dataDirectory: string): AppDatabase {
 export function openInMemoryDatabase(): AppDatabase {
   const db = new Database(":memory:");
   initialiseDatabase(db);
+  validateDatabaseInvariants(db);
 
   return {
     connection: db,
@@ -55,11 +98,26 @@ export function openInMemoryDatabase(): AppDatabase {
   };
 }
 
+/** Refuse to expose a database whose declared foreign-key relationships are inconsistent. */
+export function validateDatabaseInvariants(db: Database.Database): void {
+  const violations = db.pragma("foreign_key_check") as Array<{
+    table: string;
+    rowid: number | null;
+    parent: string;
+    fkid: number;
+  }>;
+  if (violations.length > 0) {
+    const first = violations[0];
+    throw new Error(`数据库外键校验失败，共 ${violations.length} 处不一致；首处涉及表 ${first.table}、父表 ${first.parent}。数据库保持关闭状态，请从可恢复备份恢复后再启动。`);
+  }
+}
+
 export function initialiseDatabase(db: Database.Database): void {
   assertSupportedSchemaVersion(db);
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
 
+  db.transaction(() => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY,
@@ -1201,6 +1259,9 @@ export function initialiseDatabase(db: Database.Database): void {
   migrateContentBriefDepthPreference(db);
   migrateArticleResearchLinks(db);
   migrateArticleDraftCandidates(db);
+  db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+    .run(LEGACY_SCHEMA_RECONCILIATION_MIGRATION_VERSION, new Date().toISOString());
+  })();
 }
 
 function assertSupportedSchemaVersion(db: Database.Database): void {
@@ -1219,7 +1280,9 @@ function hasAppliedMigration(db: Database.Database, version: number): boolean {
 }
 
 function needsSchemaUpgrade(db: Database.Database): boolean {
-  if (!hasAppliedMigration(db, LATEST_SCHEMA_MIGRATION_VERSION)) return true;
+  for (let version = 1; version <= LATEST_SCHEMA_MIGRATION_VERSION; version += 1) {
+    if (!hasAppliedMigration(db, version)) return true;
+  }
   // Migration ledgers can outlive a partially packaged development build.
   // Validate the column used on normal brief reads even when the ledger says
   // the latest migration was applied, and back up before repairing it.

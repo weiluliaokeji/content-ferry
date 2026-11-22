@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "lib": ["ES2022"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "outDir": "integrations/deepseek-harness/runtime-lib",
+    "rootDir": "src",
+    "types": ["node"]
+  },
+  "include": ["src/main/runtime/start-runtime.ts", "src/main/runtime/standalone-runtime-process.ts"]
+}

@@ -143,6 +143,8 @@ export function App() {
     setSourceType,
     sourcePreview,
     setSourcePreview,
+    sourceCandidatePreview,
+    setSourceCandidatePreview,
     libraryPage,
     setLibraryPage,
     publishPendingPage,
@@ -288,6 +290,7 @@ export function App() {
     saveProfile,
     openSource,
     scanSource,
+    connectSource,
     chooseDirectory,
     openProjectCreator,
     closeBrief,
@@ -367,6 +370,8 @@ export function App() {
     setOrphanedWechatJob,
     correctedWechatStatus,
     setCorrectedWechatStatus,
+    correctedWechatDraftMediaId,
+    setCorrectedWechatDraftMediaId,
     wechatStatusReason,
     setWechatStatusReason,
     wechatCorrectionSaving,
@@ -563,6 +568,8 @@ export function App() {
       setSourceType,
       sourcePreview,
       setSourcePreview,
+      sourceCandidatePreview,
+      setSourceCandidatePreview,
       libraryPage,
       setLibraryPage,
       publishPendingPage,
@@ -712,6 +719,7 @@ export function App() {
       saveProfile,
       openSource,
       scanSource,
+      connectSource,
       chooseDirectory,
       openProjectCreator,
       closeBrief,
@@ -1745,7 +1753,7 @@ export function App() {
         <label>AppID<input autoFocus value={wechatAppId} onChange={(event) => setWechatAppId(event.target.value)} autoComplete="off" /></label>
         <label>AppSecret<input type="password" value={wechatAppSecret} onChange={(event) => setWechatAppSecret(event.target.value)} autoComplete="new-password" placeholder={wechatCredentialStatus.appSecretConfigured ? "已配置；留空不修改" : "首次连接必须填写"} /></label>
         <label>消息校验 Token<input type="password" value={wechatCallbackToken} onChange={(event) => setWechatCallbackToken(event.target.value)} autoComplete="new-password" placeholder={wechatCredentialStatus.callbackTokenConfigured ? "已配置；留空不修改" : "首次连接必须填写"} /><small>填写公众号后台“服务器配置”中的 Token，不是 EncodingAESKey。</small></label>
-        <div className="connection-explanation"><strong>本地回调监听地址</strong><code>{wechatCredentialStatus.localCallbackUrl}</code><small>文渡本地固定监听 4317 端口。公众号不能直接访问 127.0.0.1；你的公网 HTTPS 回调服务需要把请求转发到这个本地地址，公网通常使用 443 端口。</small></div>
+        <div className="connection-explanation"><strong>本地回调监听地址</strong><code>{wechatCredentialStatus.localCallbackUrl}</code><small>此地址由文渡共享运行时提供，端口可能随本机运行时配置变化。公众号不能直接访问 127.0.0.1；你的公网 HTTPS 回调服务需要把请求转发到这里，公网通常使用 443 端口。</small></div>
         <p className="hint">“保存并测试连接”会向微信申请一次 access_token，用来验证 AppID、AppSecret、网络和 IP 白名单；不会创建草稿、发布文章或验证公网回调。</p>
         {wechatTestResult === "success" && <p className="success-message">连接测试成功：AppID、AppSecret、网络和当前 IP 白名单均可用。配置已保存。</p>}
         {wechatTestError && <p className="error">连接测试失败：{wechatTestError}。窗口会保留，请修改后重试。</p>}
@@ -1853,10 +1861,15 @@ export function App() {
     </Modal>}
     {correctingWechatJob && <Modal onClose={() => setCorrectingWechatJob(undefined)} disabled={wechatCorrectionSaving} closeOnBackdrop={false} title="人工校正微信状态" eyebrow="回执异常兜底">
       <form onSubmit={saveWechatStatusCorrection} className="profile-form status-correction-modal">
-        <p className="hint">如果你是在微信公众号后台直接发布，核实结果后即可立即校正，无需等待。此操作不会再次调用发布接口。</p>
+        <p className="hint">请先在公众号后台核对任务对应的草稿或发表记录。恢复草稿只会把已有草稿关联回任务，不会创建或发布草稿；公开发布仍需另行确认。</p>
         <div className="status-correction-warning"><strong>请先在公众号后台核实</strong><span>特别是群发任务，错误标记可能导致后续误判和重复发送。</span></div>
-        <label>最终状态<select value={correctedWechatStatus} disabled={wechatCorrectionSaving} onChange={(event) => setCorrectedWechatStatus(event.target.value as "published" | "failed" | "cancelled")}><option value="published">已发布</option><option value="failed">发布失败</option><option value="cancelled">取消发布</option></select></label>
-        <label>核实依据（可选）<textarea autoFocus value={wechatStatusReason} disabled={wechatCorrectionSaving} onChange={(event) => { setWechatStatusReason(event.target.value); setWechatCorrectionError(""); }} maxLength={500} placeholder="例如：在公众号后台“发表记录”确认已发布，文章链接为……" /><small>{wechatStatusReason.length}/500，可留空</small></label>
+        <label>核实结果<select value={correctedWechatStatus} disabled={wechatCorrectionSaving} onChange={(event) => { const status = event.target.value as "draft_ready" | "published" | "failed" | "cancelled"; setCorrectedWechatStatus(status); if (status === "draft_ready") setWechatStatusReason(""); }}>
+          {(correctingWechatJob.status !== "draft_creating" && !(correctingWechatJob.status === "needs_manual_reconciliation" && !correctingWechatJob.draftMediaId)) && <option value="published">已发布</option>}
+          {(correctingWechatJob.status === "draft_creating" || (correctingWechatJob.status === "needs_manual_reconciliation" && !correctingWechatJob.draftMediaId)) && <option value="draft_ready">草稿已存在，恢复到此任务</option>}
+          <option value="failed">{correctingWechatJob.draftMediaId ? "确认发布失败" : "确认微信未创建草稿"}</option><option value="cancelled">确认已取消</option>
+        </select></label>
+        {correctedWechatStatus === "draft_ready" && <label>微信草稿 media_id<input autoFocus value={correctedWechatDraftMediaId} disabled={wechatCorrectionSaving} onChange={(event) => { setCorrectedWechatDraftMediaId(event.target.value); setWechatCorrectionError(""); }} maxLength={256} placeholder="从已核实的微信草稿记录中填写" /><small>只绑定已有草稿；请确认标题和公众号账号匹配。</small></label>}
+        <label>核实依据{correctedWechatStatus === "draft_ready" ? "（必填）" : "（可选）"}<textarea autoFocus={correctedWechatStatus !== "draft_ready"} value={wechatStatusReason} disabled={wechatCorrectionSaving} onChange={(event) => { setWechatStatusReason(event.target.value); setWechatCorrectionError(""); }} maxLength={500} placeholder={correctedWechatStatus === "draft_ready" ? "填写公众号账号、草稿标题及核对位置" : "例如：在公众号后台“发表记录”确认已发布，文章链接为……"} /><small>{wechatStatusReason.length}/500{correctedWechatStatus === "draft_ready" ? "，必填" : "，可留空"}</small></label>
         {wechatCorrectionError && <p className="error">{wechatCorrectionError}</p>}
         <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setCorrectingWechatJob(undefined)} disabled={wechatCorrectionSaving}>取消</button><button disabled={wechatCorrectionSaving}>{wechatCorrectionSaving ? "正在保存…" : "确认校正"}</button></div>
       </form>
@@ -1908,7 +1921,13 @@ export function App() {
     </Modal>}
     {publishCropImage && <CoverCropModal image={publishCropImage} aspectRatio={parsePromptAspectRatio(modelScopePrompt)} onCancel={() => setPublishCropImage(undefined)} onConfirm={saveCroppedPublishCover} />}
 
-    {sourceModalOpen && <Modal onClose={() => setSourceModalOpen(false)} disabled={saving} closeOnBackdrop={false} title="配置文章库" eyebrow="只读导入预览" wide><label>内容源类型<select value={sourceType} onChange={(event) => setSourceType(event.target.value as "vitepress" | "plain")}><option value="vitepress">VitePress 文章库</option><option value="plain">普通 Markdown 文章库</option></select></label><p className="hint">{sourceType === "vitepress" ? "选择 VitePress 仓库中的 `docs` 文件夹；只会识别 `posts/文章标题/index.md` 为文章。" : "选择包含多个 `<文章目录>/index.md` 的本地目录；不会套用 posts/ 或 public/ 约定。"}</p><form onSubmit={scanSource} className="source-form"><label>文章库路径<input autoFocus value={sourcePath} onChange={(event) => setSourcePath(event.target.value)} placeholder="例如：D:\\MySite\\docs" /></label><button type="button" className="secondary-button" onClick={() => void chooseDirectory()}>浏览…</button><button disabled={saving}>{saving ? "正在扫描…" : "保存并扫描"}</button></form>{sourcePreview && <div className="scan-result"><p><strong>发现 {sourcePreview.articleCount} 篇文章</strong><br /><small>{sourcePreview.rootPath}</small></p>{sourcePreview.sitePageCount > 0 && <p className="hint compact-hint">已自动排除 {sourcePreview.sitePageCount} 个站点页、列表页或配置页，不会作为文章导入。</p>}{sourcePreview.warnings.map((warning) => <p className="error" key={warning}>{warning}</p>)}<ul className="preview-list">{sourcePreview.items.map((item) => <li key={item.relativePath}><span><strong>{item.title ?? item.relativePath}</strong><small>{item.relativePath}</small></span><em>{item.frontMatterKeys.length ? item.frontMatterKeys.join(" · ") : "无 Front Matter"}</em></li>)}</ul>{sourcePreview.truncated && <p className="hint">预览已截断，但文章总数已完整统计。</p>}<div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setSourceModalOpen(false)}>稍后再说</button><button type="button" onClick={() => { setSourceModalOpen(false); openProjectCreator(); }}>下一步：新建文章</button></div></div>}</Modal>}
+    {sourceModalOpen && <Modal onClose={() => setSourceModalOpen(false)} disabled={saving} closeOnBackdrop={false} title="配置文章库" eyebrow="先只读预览，再确认接入" wide>
+      <label>内容源类型<select value={sourceType} onChange={(event) => { setSourceType(event.target.value as "vitepress" | "plain"); setSourceCandidatePreview(undefined); }}><option value="vitepress">VitePress 文章库</option><option value="plain">普通 Markdown 文章库</option></select></label>
+      <p className="hint">{sourceType === "vitepress" ? "选择 VitePress 仓库中的 `docs` 文件夹；只会识别 `posts/文章标题/index.md` 为文章。预览不会更改目录或文章。" : "选择包含多个 `<文章目录>/index.md` 的本地目录；不会套用 posts/ 或 public/ 约定。预览不会更改目录或文章。"}</p>
+      <form onSubmit={scanSource} className="source-form"><label>文章库路径<input autoFocus value={sourcePath} onChange={(event) => { setSourcePath(event.target.value); setSourceCandidatePreview(undefined); }} placeholder="例如：D:\\MySite\\docs" /></label><button type="button" className="secondary-button" onClick={() => void chooseDirectory()}>浏览…</button><button disabled={saving}>{saving ? "正在预览…" : "只读预览"}</button></form>
+      {sourceCandidatePreview && <div className="scan-result"><p><strong>发现 {sourceCandidatePreview.articleCount} 篇文章</strong><br /><small>{sourceCandidatePreview.rootPath}</small></p>{sourceCandidatePreview.sitePageCount > 0 && <p className="hint compact-hint">已自动排除 {sourceCandidatePreview.sitePageCount} 个站点页、列表页或配置页，不会作为文章导入。</p>}{sourceCandidatePreview.warnings.map((warning) => <p className="error" key={warning}>{warning}</p>)}<ul className="preview-list">{sourceCandidatePreview.items.map((item) => <li key={item.relativePath}><span><strong>{item.title ?? item.relativePath}</strong><small>{item.relativePath}</small></span><em>{item.frontMatterKeys.length ? item.frontMatterKeys.join(" · ") : "无 Front Matter"}</em></li>)}</ul>{sourceCandidatePreview.truncated && <p className="hint">预览已截断，但文章总数已完整统计。</p>}<div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setSourceModalOpen(false)}>稍后再说</button><button type="button" onClick={() => void connectSource()} disabled={saving}>{saving ? "正在接入…" : "确认使用此文章库"}</button></div></div>}
+      {sourcePreview && !sourceCandidatePreview && <p className="hint">当前已接入：{sourcePreview.rootPath}（{sourcePreview.articleCount} 篇文章）</p>}
+    </Modal>}
 
     {projectModalOpen && <Modal onClose={() => setProjectModalOpen(false)} disabled={saving} closeOnBackdrop={false} title="新建文章" eyebrow="从想法到资料">
       <p className="hint">创作主题是唯一必填项；它决定文章要讨论什么。写作目标描述希望读者获得什么，两者不重复。创建后可立即联网补研，也可先创建草稿。</p>

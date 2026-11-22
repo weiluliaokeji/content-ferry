@@ -69,7 +69,7 @@ export type ContentReview = { projectId: string; status: "pending" | "needs_revi
 export type WechatPublishJob = {
   id: string; accountId: string; projectId: string | null; sourceRelativePath: string | null; mode: "draft" | "publish" | "mass"; title: string;
   draftMediaId: string | null; publishId: string | null; messageId: string | null;
-  status: "draft_ready" | "browser_editing" | "submitted" | "published" | "failed" | "cancelled"; errorMessage: string | null;
+  status: "draft_creating" | "draft_ready" | "browser_editing" | "submitted" | "published" | "failed" | "needs_manual_reconciliation" | "cancelled"; errorMessage: string | null;
   statusSource: "system" | "wechat" | "browser" | "manual"; statusNote: string | null;
   declareOriginal: boolean; enableReward: boolean; isAiGenerated: boolean; collectionName: string; updatedAt: string;
 };

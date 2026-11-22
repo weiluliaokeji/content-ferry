@@ -1,0 +1,13 @@
+{
+  "client": {
+    "id": "fixture-client-id",
+    "kind": "deepseek-harness-plugin",
+    "version": "0.1.0",
+    "protocol": {
+      "minimum": 1,
+      "maximum": 1
+    }
+  },
+  "workspaceId": "fixture-workspace-id",
+  "bootstrapCredential": "fixture-bootstrap-credential-not-a-secret"
+}

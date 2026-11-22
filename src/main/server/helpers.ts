@@ -3,6 +3,9 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { AppDatabase } from "../db/database";
 import { selectionEditInput } from "./schemas";
+import { initialArticleTitle } from "../../shared/article-title";
+
+export { initialArticleTitle };
 
 export function persistResearchConversation(
   database: AppDatabase,
@@ -266,27 +269,6 @@ export function describeValidationIssue(issue: z.core.$ZodIssue | undefined): st
   if (issue.code === "too_small") return `${field}不能为空。`;
   if (issue.code === "invalid_format") return `${field}格式不正确。`;
   return `${field}无效，请检查后重试。`;
-}
-
-export function initialArticleTitle(topic: string, title?: string): string {
-  if (title) return title;
-  const normalizedTopic = topic.replace(/\s+/g, " ").trim();
-  const quotedTitle = /[《「“「『]([^》」”』]{2,120})[》」”』]/.exec(normalizedTopic)?.[1]?.trim();
-  if (quotedTitle) return quotedTitle;
-
-  const commandPrefix = /^(?:(?:请\s*)?(?:帮我\s*)?|麻烦\s*)?(?:撰写|编写|创作|生成|起草|写作|写|制作)\s*(?:(?:一篇|一则|一份|一个)\s*|(?:关于|有关|围绕|以)\s*)/u;
-  const startsWithInstruction = commandPrefix.test(normalizedTopic);
-  const instructionFreeTopic = startsWithInstruction
-    ? normalizedTopic
-      .replace(commandPrefix, "")
-      .replace(/^(?:关于|有关|围绕|以)\s*/u, "")
-      .replace(/\s*(?:的)?(?:微信公众号|公众号|微信公号|微信|博客园|博客|知乎|掘金|CSDN)?(?:推文|文章|长文)\s*$/u, "")
-      .trim()
-    : normalizedTopic;
-  if (instructionFreeTopic && instructionFreeTopic.length <= 120) return instructionFreeTopic;
-  if (normalizedTopic.length <= 120) return normalizedTopic;
-  const timestamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 13);
-  return `创作草稿-${timestamp}`;
 }
 
 export function extractHistoricalSeries(titles: Array<string | null>): Array<{ name: string; count: number; examples: string[] }> {

@@ -1,6 +1,6 @@
 import type { BrowserWindow } from "electron";
-import type { AppDatabase } from "../db/database";
 import type { SearchResultItem } from "../ai/web-search";
+import type { RuntimeClient } from "../runtime/start-runtime";
 
 // 共享运行时状态（自 index.ts 拆分）
 // 采用对象封装以便各模块通过 import 共享并可原地修改字段。
@@ -41,7 +41,7 @@ export const state = {
   fiftyoneCtoCategoryWindow: undefined as BrowserWindow | undefined,
   wechatBackendAdvanceTask: undefined as Promise<void> | undefined,
   wechatBackendTarget: undefined as WechatBackendTarget | undefined,
-  runtimeDatabase: undefined as AppDatabase | undefined,
+  runtimeClient: undefined as RuntimeClient | undefined,
   runtimeBootstrapPromise: undefined as Promise<void> | undefined,
   runtimeShutdown: undefined as (() => Promise<void>) | undefined,
   shutdownPromise: undefined as Promise<void> | undefined,

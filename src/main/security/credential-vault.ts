@@ -14,7 +14,8 @@ export class ElectronCredentialVault implements CredentialVault {
       isEncryptionAvailable(): boolean;
       encryptString(value: string): Buffer;
       decryptString(value: Buffer): string;
-    }
+    },
+    private readonly legacyDecrypt?: (encryptedValue: Buffer) => string
   ) {}
 
   encrypt(plainText: string): Buffer {
@@ -25,9 +26,14 @@ export class ElectronCredentialVault implements CredentialVault {
   }
 
   decrypt(encryptedValue: Buffer): string {
-    if (!this.safeStorage.isEncryptionAvailable()) {
-      throw new Error("Windows secure credential storage is unavailable.");
+    if (this.safeStorage.isEncryptionAvailable()) {
+      try {
+        return this.safeStorage.decryptString(encryptedValue);
+      } catch (safeStorageError) {
+        if (!this.legacyDecrypt) throw safeStorageError;
+      }
     }
-    return this.safeStorage.decryptString(encryptedValue);
+    if (this.legacyDecrypt) return this.legacyDecrypt(encryptedValue);
+    throw new Error("Windows secure credential storage is unavailable.");
   }
 }

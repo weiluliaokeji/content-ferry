@@ -24,12 +24,11 @@ import { createWebSearchClient, type VisibleBrowserSearch, type WebSearchClient,
 import { ModelProviderUnavailableError, UnavailableModelProvider, type ModelProvider } from "../ai/model-provider";
 import type { CredentialVault } from "../security/credential-vault";
 import type { HealthResponse } from "../../shared/contracts";
-import { WechatApiError, WechatPublishingService } from "../wechat/wechat-publishing-service";
-import { CsdnChannelError, CsdnChannelService } from "../csdn/csdn-channel-service";
-import { CnblogsChannelError, CnblogsChannelService } from "../cnblogs/cnblogs-channel-service";
-import { JuejinChannelError, JuejinChannelService } from "../juejin/juejin-channel-service";
-import { FiftyoneCtoChannelError, FiftyoneCtoChannelService } from "../fiftyone-cto/fiftyone-cto-channel-service";
-import { WechatCallbackService } from "../wechat/wechat-callback-service";
+import { WechatApiError } from "../wechat/wechat-publishing-service";
+import { CsdnChannelError } from "../csdn/csdn-channel-service";
+import { CnblogsChannelError } from "../cnblogs/cnblogs-channel-service";
+import { JuejinChannelError } from "../juejin/juejin-channel-service";
+import { FiftyoneCtoChannelError } from "../fiftyone-cto/fiftyone-cto-channel-service";
 import { createDailyLogStream } from "../logging/daily-log-stream";
 import { AppCredentialRepository } from "../security/app-credential-repository";
 import { CoverGenerationService } from "../content/modelscope-cover-service";
@@ -37,17 +36,7 @@ import { ModelConnectionRepository } from "../ai/model-connection-repository";
 import { SkillRegistry } from "../skills/skill-registry";
 import { ConfiguredModelProvider } from "../ai/configured-model-provider";
 import { AiAuditLog, auditLogDirectory } from "../ai/ai-audit-log";
-import {
-  detectCodexBinary,
-  loadAppSettings,
-  markCodexBinaryMissing,
-  markCodexLoginRequired,
-  markCodexReady,
-  markFirstRunCompleted,
-  resolveAgentWorkspaceDir,
-  resolveDataDir,
-  saveAppSettings
-} from "../config/first-run";
+import type { RuntimeSettingsPort } from "../runtime/runtime-settings";
 import type {
   AppSettings as AppSettingsContract,
   CodexStatus as CodexStatusContract
@@ -74,7 +63,6 @@ import { AwenPracticeCommandRunner } from "../agent/awen-practice-command-runner
 import { AwenPracticeProjectEditor } from "../agent/awen-practice-project-editor";
 import { AwenPracticeWebCapture } from "../agent/awen-practice-web-capture";
 import { AwenPracticeDemoCapture } from "../agent/awen-practice-demo-capture";
-import { getDataDirectory } from "../config/paths";
 import { AgentMemoryRepository } from "../ai/agent-memory-repository";
 import { ResearchTaskRepository } from "../content/research-task-repository";
 import { ArticlePracticeTaskRepository } from "../content/article-practice-task-repository";
@@ -87,16 +75,32 @@ import { SystemToolRegistry } from "../agent/system-tool-registry";
 import { PermissionGrantRepository } from "../agent/permission-grant-repository";
 import { ToolWorkflowRepository } from "../agent/tool-workflow-repository";
 import { GitSourceService } from "../agent/git-source-service";
-import { PublishTaskModule } from "../publishing/publish-task-module";
+import { createContentFerryCore, type ContentFerryPublishingOptions } from "../core/contentferry-core";
+import { createStartupRecoveryController } from "./startup-recovery-controller";
+import type { MermaidRenderer } from "../publishing/mermaid-markdown";
+import type { CsdnChannelService } from "../csdn/csdn-channel-service";
+
+const startupRecoveryHandlers = new WeakMap<ReturnType<typeof Fastify>, () => void>();
+
+/** Resume deferred task recovery after the host has completed startup prerequisites. */
+export function resumeServerStartupRecovery(server: ReturnType<typeof Fastify>): void {
+  startupRecoveryHandlers.get(server)?.();
+}
+import type { CnblogsChannelService } from "../cnblogs/cnblogs-channel-service";
+import type { ContentFerryPublishingServices } from "../core/contentferry-core";
+import type { JuejinChannelService } from "../juejin/juejin-channel-service";
+import { registerRuntimeContentRoutes, registerRuntimeRoutes } from "../runtime/runtime-routes";
+import type { RuntimeSessionManager } from "../runtime/runtime-session-manager";
 
 const LEGACY_ARCHIVE_CUTOFF = "2026-08-11 00:00:00";
 
 function runLegacyArchiveMigration(
   contentSources: ContentSourceService,
   accounts: AccountRepository,
-  log: FastifyBaseLogger
+  log: FastifyBaseLogger,
+  runtimeSettings: RuntimeSettingsPort
 ): void {
-  const settings = loadAppSettings();
+  const settings = runtimeSettings.load();
   if (settings.legacyArchiveMigrationDone) return;
   try {
     const workspace = accounts.getOrCreateDefaultWorkspace();
@@ -110,7 +114,7 @@ function runLegacyArchiveMigration(
       { archivedCount: result.archivedCount, cutoff: LEGACY_ARCHIVE_CUTOFF },
       "Legacy archive migration completed"
     );
-    saveAppSettings({ legacyArchiveMigrationDone: true });
+    runtimeSettings.save({ legacyArchiveMigrationDone: true });
   } catch (error) {
     log.warn({ err: error }, "Legacy archive migration failed; will retry on next launch");
   }
@@ -142,33 +146,52 @@ export function buildServer(
     juejinChannel?: JuejinChannelService;
     /** 是否执行一次性存量数据迁移（应用启动时启用，测试默认关闭）。 */
     runMigrations?: boolean;
+    /** Host-owned settings and directory operations. */
+    runtimeSettings?: RuntimeSettingsPort;
+    /** Host-resolved data directory used when a setting has not been initialized. */
+    dataDirectory?: string;
+    /** Host-provided diagram renderer; absent hosts keep source Mermaid blocks intact. */
+    mermaidRenderer?: MermaidRenderer;
+    /** Enabled only when the host owns runtime client authentication. */
+    runtimeSessionManager?: RuntimeSessionManager;
+    /** Hold background task recovery until host-specific data preparation has completed. */
+    deferBackgroundRecovery?: boolean;
+    /** Share the runtime-owned publishing services with the Electron compatibility API. */
+    publishingServices?: ContentFerryPublishingServices;
+    /** Whether this server owns and must stop the publish-task module at close. */
+    ownsPublishingServices?: boolean;
+    /** Configure the runtime-owned publishing adapters with this host's model connections. */
+    setPublishingModelProvider?: (provider: ModelProvider) => void;
   }
 ) {
+  const runtimeSettings = options?.runtimeSettings;
+  if (!runtimeSettings) throw new Error("RuntimeSettingsPort must be provided by the host.");
   const server = Fastify({
     bodyLimit: 22 * 1024 * 1024,
     logger: options?.logFilePath
       ? { level: "info", base: { pid: process.pid, buildId: options.buildId ?? "development" }, stream: createDailyLogStream(path.dirname(options.logFilePath)) }
       : true
   });
-  const accounts = new AccountRepository(database.connection);
-  const contentSources = new ContentSourceService(database.connection);
-  const contentProjects = new ContentProjectRepository(database.connection);
-  const contentBriefs = new ContentBriefRepository(database.connection);
-  const contentOutlines = new ContentOutlineRepository(database.connection);
-  const contentPracticePlans = new ContentPracticePlanRepository(database.connection);
-  const contentDrafts = new ContentDraftRepository(database.connection);
-  const contentResearch = new ContentResearchRepository(database.connection);
-  const researchTasks = new ResearchTaskRepository(database.connection);
-  const articlePracticeTasks = new ArticlePracticeTaskRepository(database.connection);
-  const articleDraftRuns = new ArticleDraftRunRepository(database.connection);
+  const core = createContentFerryCore(database.connection, options?.publishingServices?.publishTasks);
+  const {
+    accounts,
+    articleDraftRuns,
+    articlePracticeTasks,
+    contentBriefs,
+    contentDrafts,
+    contentGenerationReviews,
+    contentOutlines,
+    contentPracticePlans,
+    contentProjects,
+    contentResearch,
+    contentReviews,
+    contentSources,
+    researchRuns,
+    researchTasks
+  } = core;
   const interruptedPracticeTasks = articlePracticeTasks.recoverInterrupted();
   if (interruptedPracticeTasks.length > 0) server.log.info({ count: interruptedPracticeTasks.length }, "Article practice tasks await an explicit resume choice");
-  const researchRuns = new ResearchRunRepository(database.connection);
-  const contentReviews = new ContentReviewRepository(database.connection);
-  const contentGenerationReviews = new ContentGenerationReviewRepository(database.connection);
   const remoteImages = new RemoteImageImportService(assetStore, contentSources);
-  const wechat = new WechatPublishingService(database.connection, accounts, vault, assetStore, contentSources);
-  const wechatCallbacks = new WechatCallbackService(database.connection, accounts, vault);
   const appCredentials = new AppCredentialRepository(database.connection, vault);
   const getTavilyApiKey = (): string | undefined => {
     if (appCredentials.configured("web_search:tavily_api_key")) {
@@ -176,10 +199,10 @@ export function buildServer(
     }
     return process.env.TAVILY_API_KEY?.trim() || undefined;
   };
-  const getResearchProxyUrl = (): string => loadAppSettings().researchProxyUrl?.trim() ?? "";
+  const getResearchProxyUrl = (): string => runtimeSettings.load().researchProxyUrl?.trim() ?? "";
   const modelConnections = new ModelConnectionRepository(database.connection, appCredentials);
   const skills = options?.skillsDirectory ? new SkillRegistry(database.connection, options.skillsDirectory) : undefined;
-  const aiAuditLog = skills ? new AiAuditLog(loadAppSettings().dataDir, () => loadAppSettings().auditAiCalls) : undefined;
+  const aiAuditLog = skills ? new AiAuditLog(runtimeSettings.load().dataDir, () => runtimeSettings.load().auditAiCalls) : undefined;
   const webSearch = options?.webSearch ?? createWebSearchClient({
     getTavilyApiKey,
     getResearchProxyUrl,
@@ -193,19 +216,25 @@ export function buildServer(
       skills,
       modelProvider,
       aiAuditLog,
-      webSearch
+      webSearch,
+      () => runtimeSettings.load()
     )
     : modelProvider;
-  const imageCandidateReview = new ImageCandidateReviewService(options?.imageReviewImageSource ?? remoteImages, effectiveModelProvider, modelConnections, skills);
+  options?.setPublishingModelProvider?.(effectiveModelProvider);
+  const imageCandidateReview = new ImageCandidateReviewService(options?.imageReviewImageSource ?? remoteImages, effectiveModelProvider, modelConnections, skills, () => runtimeSettings.load());
   const draftImageCuration = new DraftImageCurationService(effectiveModelProvider, webSearch, imageCandidateReview, remoteImages, contentSources);
   const aiContent = new AiContentService(database.connection, effectiveModelProvider, contentSources, webSearch);
-  const publishTasks = new PublishTaskModule(database.connection);
-  const csdnChannels = new CsdnChannelService(database.connection, accounts, contentSources, effectiveModelProvider, assetStore, publishTasks);
-  const cnblogsChannels = options?.cnblogsChannel
-    ?? new CnblogsChannelService(database.connection, accounts, vault, contentSources, effectiveModelProvider, assetStore, fetch, publishTasks);
-  const juejinChannels = options?.juejinChannel
-    ?? new JuejinChannelService(database.connection, accounts, vault, contentSources, effectiveModelProvider, assetStore, fetch, publishTasks);
-  const fiftyoneCtoChannels = new FiftyoneCtoChannelService(database.connection, accounts, vault, contentSources, effectiveModelProvider, assetStore, fetch, publishTasks);
+  const publishingOptions: ContentFerryPublishingOptions = {
+    vault,
+    modelProvider: effectiveModelProvider,
+    assetStore,
+    fetcher: fetch,
+    mermaidRenderer: options?.mermaidRenderer,
+    cnblogsChannel: options?.cnblogsChannel,
+    juejinChannel: options?.juejinChannel
+  };
+  const publishing = options?.publishingServices ?? core.createPublishingServices(publishingOptions);
+  const { wechat, wechatCallbacks, csdnChannels, cnblogsChannels, juejinChannels, fiftyoneCtoChannels, publishTasks } = publishing;
   const coverGenerator = new CoverGenerationService(database.connection, modelConnections, assetStore, contentSources, fetch, aiAuditLog);
   const execution = new ExecutionService();
   const executionRuns = new ExecutionRepository(database.connection);
@@ -213,7 +242,7 @@ export function buildServer(
   if (interruptedExecutionRuns > 0) server.log.warn({ interruptedExecutionRuns }, "Execution runs marked interrupted after restart");
   const researchTaskRunner = new ResearchTaskRunner(database, researchTasks, researchRuns, contentProjects, contentResearch, aiContent, server.log);
   server.addHook("onClose", async () => researchTaskRunner.stop());
-  server.addHook("onClose", async () => publishTasks.stop());
+  if (options?.ownsPublishingServices !== false) server.addHook("onClose", async () => publishTasks.stop());
   const systemTools = new SystemToolRegistry();
   const awenPracticeCodeRunner = new AwenPracticeCodeRunner(
     execution,
@@ -222,7 +251,7 @@ export function buildServer(
     options?.practiceWorkspaceRoot?.trim() || undefined
   );
   const awenPracticeCommandRunner = new AwenPracticeCommandRunner(execution, executionRuns, systemTools, awenPracticeCodeRunner);
-  const practiceDataDirectory = loadAppSettings().dataDir?.trim() || getDataDirectory();
+  const practiceDataDirectory = runtimeSettings.load().dataDir?.trim() || options?.dataDirectory?.trim() || process.cwd();
   const awenPracticeProjectEditor = new AwenPracticeProjectEditor(contentProjects, articlePracticeTasks, practiceDataDirectory);
   const awenPracticeWebCapture = new AwenPracticeWebCapture(contentSources, contentProjects);
   const awenPracticeDemoCapture = new AwenPracticeDemoCapture(contentSources, contentProjects, awenPracticeCodeRunner, executionRuns);
@@ -270,7 +299,7 @@ export function buildServer(
     });
   }
   if (interruptedDraftRuns.length > 0) server.log.info({ count: interruptedDraftRuns.length }, "Interrupted article draft runs were reconciled against current author data");
-  const gitSources = new GitSourceService(execution, executionRuns, () => loadAppSettings().agentWorkspaceDir);
+  const gitSources = new GitSourceService(execution, executionRuns, () => runtimeSettings.load().agentWorkspaceDir);
   const articleChat = new AwenConversationService(
     database.connection,
     effectiveModelProvider,
@@ -386,36 +415,36 @@ export function buildServer(
     })
     .strict();
 
-  server.get<{ Reply: AppSettingsContract }>("/api/app/settings", async () => loadAppSettings());
+  server.get<{ Reply: AppSettingsContract }>("/api/app/settings", async () => runtimeSettings.load());
 
   server.put<{ Body: unknown; Reply: AppSettingsContract }>(
     "/api/app/settings",
     async (request, reply) => {
       const patch = appSettingsInput.parse(request.body);
       if (patch.dataDir !== undefined) {
-        const resolved = resolveDataDir(patch.dataDir);
+        const resolved = runtimeSettings.resolveDataDirectory(patch.dataDir);
         if (!resolved.ok) {
           return reply.code(400).send({ error: resolved.reason ?? "数据目录不可用。" } as never);
         }
         patch.dataDir = resolved.path;
       }
       if (patch.agentWorkspaceDir !== undefined) {
-        const resolved = resolveAgentWorkspaceDir(patch.agentWorkspaceDir);
+        const resolved = runtimeSettings.resolveAgentWorkspaceDirectory(patch.agentWorkspaceDir);
         if (!resolved.ok) return reply.code(400).send({ error: resolved.reason ?? "阿文工作区不可用。" } as never);
         patch.agentWorkspaceDir = resolved.path;
       }
-      return saveAppSettings(patch);
+      return runtimeSettings.save(patch);
     }
   );
 
   server.post<{ Reply: { directory: string } }>("/api/app/audit-log/clear", async () => {
-    const auditLog = new AiAuditLog(loadAppSettings().dataDir, () => loadAppSettings().auditAiCalls);
+    const auditLog = new AiAuditLog(runtimeSettings.load().dataDir, () => runtimeSettings.load().auditAiCalls);
     auditLog.clear();
-    return { directory: auditLogDirectory(loadAppSettings().dataDir) };
+    return { directory: auditLogDirectory(runtimeSettings.load().dataDir) };
   });
 
   server.get<{ Reply: { directory: string; enabled: boolean } }>("/api/app/audit-log", async () => {
-    const settings = loadAppSettings();
+    const settings = runtimeSettings.load();
     return { directory: auditLogDirectory(settings.dataDir), enabled: settings.auditAiCalls };
   });
 
@@ -426,37 +455,38 @@ export function buildServer(
     if (!body.success) {
       return reply.code(400).send({ error: "缺少 dataDir 字段。" } as never);
     }
-    return markFirstRunCompleted(body.data.dataDir);
+    return runtimeSettings.completeFirstRun(body.data.dataDir);
   });
 
-  server.get<{ Reply: CodexStatusContract }>("/api/app/codex-status", async () => detectCodexBinary());
+  server.get<{ Reply: CodexStatusContract }>("/api/app/codex-status", async () => runtimeSettings.detectCodexBinary());
 
   server.post<{ Body: unknown; Reply: CodexStatusContract }>(
     "/api/app/codex-status/refresh",
     async (_request, reply) => {
-      const status = detectCodexBinary();
+      const status = runtimeSettings.detectCodexBinary();
       if (status.ok && status.binaryPath) {
-        markCodexReady(status.binaryPath);
+        runtimeSettings.markCodexReady(status.binaryPath);
       } else {
-        markCodexBinaryMissing();
+        runtimeSettings.markCodexBinaryMissing();
       }
       return status;
     }
   );
 
   server.post<{ Reply: { ok: boolean; message?: string } }>("/api/app/codex-login", async (_request, reply) => {
-    const status = detectCodexBinary();
+    const status = runtimeSettings.detectCodexBinary();
     if (!status.ok || !status.binaryPath) {
-      markCodexBinaryMissing();
+      runtimeSettings.markCodexBinaryMissing();
       return reply.code(404).send({ ok: false, message: status.reason ?? "codex 二进制缺失" });
     }
-    markCodexLoginRequired();
+    runtimeSettings.markCodexLoginRequired();
     return { ok: true, message: "已记录登录请求，请在浏览器中完成 ChatGPT 登录。" };
   });
 
 
   const ctx: ServerContext = {
     server,
+    runtimeSettings,
     startedAt,
     logFilePath: options?.logFilePath,
     csdnBrowserConfirm: options?.csdnBrowserConfirm,
@@ -512,6 +542,11 @@ export function buildServer(
     gitSources
   };
 
+  if (options?.runtimeSessionManager) {
+    registerRuntimeRoutes(server, options.runtimeSessionManager);
+    registerRuntimeContentRoutes(server, options.runtimeSessionManager, core);
+  }
+
   registerSystemRoutes(ctx);
   registerContentSourceRoutes(ctx);
   registerImageSearchRoutes(ctx);
@@ -537,22 +572,19 @@ export function buildServer(
     }
   }, 0);
 
-  setTimeout(() => {
+  const resumeBackgroundRecovery = createStartupRecoveryController(() => {
     if (!database.connection.open) return;
     researchTaskRunner.start();
-  }, 0);
-
-  setTimeout(() => {
-    if (!database.connection.open) return;
     void publishTasks.recover()
       .then((result) => {
         if (result.scheduled || result.reconciled) server.log.info({ ...result }, "Publish task recovery completed");
       })
       .catch((error: unknown) => server.log.warn({ err: error }, "Publish task recovery failed"));
-  }, 0);
+  }, options?.deferBackgroundRecovery === true);
+  startupRecoveryHandlers.set(server, resumeBackgroundRecovery);
 
   if (options?.runMigrations) {
-    runLegacyArchiveMigration(contentSources, accounts, server.log);
+    runLegacyArchiveMigration(contentSources, accounts, server.log, runtimeSettings);
   }
 
   return server;
@@ -570,9 +602,17 @@ export async function createServer(
   csdnBrowserConfirm?: (jobId: string) => Promise<CsdnBrowserConfirmResult | null>,
   juejinChannel?: JuejinChannelService,
   buildId?: string,
-  webSearchFetchImpl?: WebSearchFetch
+  webSearchFetchImpl?: WebSearchFetch,
+  runtimeSettings?: RuntimeSettingsPort,
+  dataDirectory?: string,
+  mermaidRenderer?: MermaidRenderer,
+  runtimeSessionManager?: RuntimeSessionManager,
+  deferBackgroundRecovery = false,
+  publishingServices?: ContentFerryPublishingServices,
+  ownsPublishingServices = true,
+  setPublishingModelProvider?: (provider: ModelProvider) => void
 ) {
-  const server = buildServer(startedAt, database, vault, modelProvider, assetStore, { logFilePath, buildId, skillsDirectory, visibleBrowserSearch, csdnBrowserConfirm, juejinChannel, webSearchFetchImpl, runMigrations: true });
+  const server = buildServer(startedAt, database, vault, modelProvider, assetStore, { logFilePath, buildId, skillsDirectory, visibleBrowserSearch, csdnBrowserConfirm, juejinChannel, webSearchFetchImpl, runtimeSettings, dataDirectory, mermaidRenderer, runtimeSessionManager, deferBackgroundRecovery, publishingServices, ownsPublishingServices, setPublishingModelProvider, runMigrations: true });
   await server.listen({ host: "127.0.0.1", port: 4317 });
   return server;
 }

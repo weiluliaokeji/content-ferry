@@ -17,6 +17,8 @@
 6. **打包** — `electron-builder`；`dist:portable` 显式选择 `portable` 目标，`dist:win` 按配置产出 NSIS 安装包 + Portable EXE。
 7. **后置校验** — `scripts/verify-installer.mjs` 检查 `app.asar` 完整性、`better_sqlite3.node`、`codex.exe`、内置技能目录和独立用户手册是否正确进入安装资源。
 
+桌面包同时包含独立共享运行时入口；Electron 启动时连接或启动该运行时，由它独占数据库与凭据。现有数据库需要 schema 升级时，启动前先以只读方式检查并显示确认/暂缓说明；确认后才备份和迁移。`verify:installer` 会检查运行时入口及其编译依赖已进入包内，`verify:boot` 覆盖打包版的实际启动路径。Harness 插件的独立运行时组合包由 `npm run build:harness-plugin` 生成，安装和实际 Harness 组合验收见 `integrations/deepseek-harness/README.md`。
+
 > `npm run typecheck`、`npm test`、`npm run rebuild:native` 三个命令在开发模式下也使用；流水线里复用它们，避免维护两份等价逻辑。
 
 ## 2. 开发者先决条件
@@ -83,7 +85,7 @@ npm run dev
 6. 模拟"已有 Codex 登录"：用一台已登录 ChatGPT 的电脑直接跑安装包，启动后不弹向导，且能直接调用 Codex。
 7. 模拟"断网"：拔网线后启动应用，登录页和主界面应正常加载，仅 AI 任务失败并显示可读错误。
 8. 模拟"升级"：覆盖安装任意两个相邻版本，确认数据目录、app-settings、数据库不丢失；新版本可继续使用。
-9. 模拟"回退"：覆盖安装回旧版本，确认旧版本仍能打开新版本的数据目录（如不兼容则有保护性提示）。
+9. 模拟“回退”：先关闭程序，从数据目录 `backups/` 恢复升级前一致性数据库备份，再安装旧版本并确认工作区可用；不能让旧程序直接写入新 schema。
 10. 打开“帮助”，确认“打开完整说明”能够打开安装包中的`docs/USER-GUIDE.md`；进入“技能与模型”，确认清单中的技能均已从`resources/assets/skills/`初始化。
 
 ## 5. 升级策略

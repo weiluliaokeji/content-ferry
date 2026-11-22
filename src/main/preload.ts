@@ -47,6 +47,8 @@ type FiftyoneCtoCategoriesContract = {
 
 contextBridge.exposeInMainWorld("contentFerry", {
   apiBaseUrl: "http://127.0.0.1:4317",
+  runtimeRequest: (method: "GET" | "POST" | "PUT" | "DELETE", route: string, body?: unknown): Promise<unknown> =>
+    ipcRenderer.invoke("contentferry:runtime-request", { method, route, body }) as Promise<unknown>,
   selectDirectory: (): Promise<string | undefined> => ipcRenderer.invoke("contentferry:select-directory") as Promise<string | undefined>,
   selectImage: (): Promise<{ fileName: string; mimeType: string; base64: string } | undefined> =>
     ipcRenderer.invoke("contentferry:select-image") as Promise<{ fileName: string; mimeType: string; base64: string } | undefined>,

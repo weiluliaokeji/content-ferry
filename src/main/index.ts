@@ -1,15 +1,16 @@
 import path from "node:path";
 import fs from "node:fs";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { app, dialog, ipcMain, Menu, net, Notification, safeStorage, shell, type OpenDialogOptions } from "electron";
-import { openDatabase } from "./db/database";
-import { AccountRepository } from "./accounts/account-repository";
+import { connectToDiscoveredRuntime, type RuntimeClient } from "./runtime/start-runtime";
+import { isAllowedRendererRuntimeRequest } from "./runtime/renderer-runtime-route-policy";
+import type { DatabaseUpgradePreview } from "./db/database";
+import { migrateLegacyCredentials } from "./runtime/electron-credential-migration";
+import { ElectronCredentialVault } from "./security/credential-vault";
+import { ChromiumLegacyCredentialDecryptor } from "./security/chromium-legacy-credential-decryptor";
+import { WindowsDpapiCredentialVault, WindowsDpapiExecutor } from "./security/windows-dpapi-credential-vault";
 import { getDataDirectory } from "./config/paths";
 import { readBuildInfo } from "./config/build-info";
-import { createServer } from "./server/create-server";
-import { ElectronCredentialVault } from "./security/credential-vault";
-import { OpenAICodexProvider } from "./ai/openai-codex-provider";
-import { LocalAssetStore } from "./content/local-asset-store";
 import { dailyLogFilePath } from "./logging/daily-log-stream";
 import {
   detectCodexBinary,
@@ -26,15 +27,14 @@ import {
 import type { AppSettings as AppSettingsContract } from "../shared/contracts";
 import { state } from "./automation/state";
 import { delay } from "./automation/delay";
-import { createMainWindow, shutdownAndExit } from "./automation/windows";
+import { createMainWindow, isTrustedRendererUrl, shutdownAndExit } from "./automation/windows";
 import { getOrCreateZhuqueWindow, runZhuqueDetection } from "./automation/zhuque-detection";
 import { getOrCreateContentAnyWindow, runContentAnyDetection } from "./automation/content-any-detection";
-import { searchWithVisibleResearchBrowser } from "./automation/research-automation";
-import { confirmCsdnBrowserPublish, driveCsdnBrowserPublish, logCsdnBrowserAssist } from "./automation/csdn-automation";
+import { driveCsdnBrowserPublish, logCsdnBrowserAssist } from "./automation/csdn-automation";
 import { driveWechatBackendToDrafts, getOrCreateWechatBackendWindow, logWechatBrowserAssist } from "./automation/wechat-automation";
 import { readCnblogsPersonalOptions } from "./automation/cnblogs-options-automation";
-import { readFiftyoneCtoCategories } from "./fiftyone-cto/fiftyone-cto-category-automation";
 import { disposeMermaidRenderer, renderMermaidToDataUrl } from "./mermaid/mermaid-render";
+import { configureCsdnDiagnosticsPath } from "./csdn/csdn-diagnostics";
 
 function launchCodexOAuthWindow(binaryPath: string): Promise<number> {
   const escapedBinary = binaryPath.replace(/'/g, "''");
@@ -222,6 +222,125 @@ function ensureRuntimeBootstrapped(reuseExistingWindow: boolean): Promise<void> 
   return state.runtimeBootstrapPromise;
 }
 
+async function startOrConnectSharedRuntime(dataDirectory: string): Promise<RuntimeClient> {
+  const request = {
+    client: { id: "contentferry-electron", kind: "electron" as const, version: app.getVersion(), protocol: { minimum: 1, maximum: 1 } },
+    workspaceId: "local-default"
+  };
+  const connect = () => connectToDiscoveredRuntime(dataDirectory, request);
+  try {
+    const existing = await connect();
+    if (existing) return existing;
+  } catch {
+    // A descriptor can be published while its listener is still becoming ready.
+  }
+
+  const entryPath = path.join(app.getAppPath(), "dist", "main", "main", "runtime", "standalone-runtime-process.js");
+  if (!fs.existsSync(entryPath)) throw new Error(`缺少共享运行时启动文件：${entryPath}`);
+  const databaseUpgrade = await inspectSharedRuntimeDatabaseUpgrade(entryPath, dataDirectory).catch(async (error: unknown) => {
+    // Another client may have acquired the owner lock and still be publishing its descriptor.
+    const retryDeadline = Date.now() + 5_000;
+    while (Date.now() < retryDeadline) {
+      try {
+        const connected = await connect();
+        if (connected) return { connected } as const;
+      } catch {
+        // Keep retrying while the existing runtime completes its startup handshake.
+      }
+      await delay(250);
+    }
+    throw error;
+  });
+  if ("connected" in databaseUpgrade) return databaseUpgrade.connected;
+  if (databaseUpgrade.unsupportedFutureSchema) {
+    throw new Error(`现有文渡数据库版本 v${databaseUpgrade.currentSchemaVersion} 高于此程序支持的 v${databaseUpgrade.targetSchemaVersion}。文渡未修改该数据库，请使用匹配版本或从备份恢复。`);
+  }
+  let allowSchemaUpgrade = false;
+  if (databaseUpgrade.requiresUpgrade) {
+    const { response } = await dialog.showMessageBox({
+      type: "question",
+      title: "确认升级文渡内部数据",
+      message: `检测到内部数据库需要从 schema v${databaseUpgrade.currentSchemaVersion} 升级到 v${databaseUpgrade.targetSchemaVersion}。`,
+      detail: "继续后，文渡会先创建包含 WAL 已提交内容的一致性数据库备份，再执行结构迁移并校验数据。迁移完成前运行时不会开放业务服务；如果选择暂缓，原数据库保持不变，本次启动停止。需要回退时先关闭文渡，再按用户指南从该备份恢复。",
+      buttons: ["备份并升级", "暂缓"],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true
+    });
+    if (response !== 0) throw new Error("你选择暂缓升级；原有内部数据未改动，文渡尚未启动。下次启动仍可重新确认。");
+    allowSchemaUpgrade = true;
+  }
+  const processLogPath = path.join(dataDirectory, "logs", "runtime-process.log");
+  fs.mkdirSync(path.dirname(processLogPath), { recursive: true });
+  const logFd = fs.openSync(processLogPath, "a");
+  try {
+    const child = spawn(process.execPath, [entryPath], {
+      cwd: app.isPackaged ? process.resourcesPath : app.getAppPath(),
+      detached: true,
+      windowsHide: true,
+      stdio: ["ignore", logFd, logFd],
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: "1",
+        CONTENTFERRY_RUNTIME_DATA_DIRECTORY: dataDirectory,
+        CONTENTFERRY_RUNTIME_SETTINGS_PATH: path.join(app.getPath("userData"), "app-settings.json"),
+        CONTENTFERRY_ENABLE_LEGACY_API: "1",
+        CONTENTFERRY_ALLOW_SCHEMA_UPGRADE: allowSchemaUpgrade ? "1" : "0",
+        CONTENTFERRY_RUNTIME_PORT: "0",
+        CONTENTFERRY_RUNTIME_VERSION: app.getVersion()
+      }
+    });
+    child.once("error", (error) => {
+      state.runtimeInfoLogger?.({ error: error.message }, "启动文渡共享运行时进程失败");
+    });
+    child.unref();
+  } finally {
+    fs.closeSync(logFd);
+  }
+
+  const deadline = Date.now() + 30_000;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const client = await connect();
+      if (client) return client;
+    } catch (error) {
+      lastError = error;
+    }
+    await delay(250);
+  }
+  throw new Error(`共享运行时未能在 30 秒内启动。日志：${processLogPath}${lastError instanceof Error ? `；最近错误：${lastError.message}` : ""}`);
+}
+
+function inspectSharedRuntimeDatabaseUpgrade(entryPath: string, dataDirectory: string): Promise<DatabaseUpgradePreview> {
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, [entryPath, "--inspect-database-upgrade"], {
+      cwd: app.isPackaged ? process.resourcesPath : app.getAppPath(),
+      windowsHide: true,
+      maxBuffer: 16 * 1024,
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: "1",
+        CONTENTFERRY_RUNTIME_DATA_DIRECTORY: dataDirectory
+      }
+    }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(stderr.trim() || `无法检查内部数据库迁移状态：${error.message}`));
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(stdout.trim());
+        if (typeof parsed !== "object" || parsed === null || !("requiresUpgrade" in parsed) || !("unsupportedFutureSchema" in parsed)) {
+          throw new Error("数据库迁移预览结果格式无效。");
+        }
+        resolve(parsed as DatabaseUpgradePreview);
+      } catch (parseError) {
+        reject(parseError instanceof Error ? parseError : new Error("无法解析数据库迁移预览结果。"));
+      }
+    });
+  });
+}
+
 async function fullBootstrap(reuseExistingWindow: boolean): Promise<void> {
   const appSettings: AppSettingsContract = loadAppSettings();
   // The data directory is sourced from app-settings.json once the wizard
@@ -232,49 +351,55 @@ async function fullBootstrap(reuseExistingWindow: boolean): Promise<void> {
     : getDataDirectory();
   const logDirectory = path.join(dataDirectory, "logs");
   fs.mkdirSync(logDirectory, { recursive: true });
+  configureCsdnDiagnosticsPath(path.join(app.getPath("userData"), "csdn-assist-diagnostics.log"));
   const logFilePath = dailyLogFilePath(logDirectory);
-  const database = openDatabase(dataDirectory);
-  state.runtimeDatabase = database;
-  const modelProvider = new OpenAICodexProvider(path.join(dataDirectory, "ai-sandbox"));
-  const assetStore = new LocalAssetStore(path.join(dataDirectory, "content-assets"));
-  const vault = new ElectronCredentialVault(safeStorage);
-  const buildId = app.isPackaged ? readBuildInfo(app.getAppPath(), app.getVersion()).buildId : `${app.getVersion()}-development`;
-  const server = await createServer(
-    new Date().toISOString(),
-    database,
-    vault,
-    modelProvider,
-    assetStore,
-    logFilePath,
-    path.join(dataDirectory, "skills"),
-    searchWithVisibleResearchBrowser,
-    confirmCsdnBrowserPublish,
-    undefined,
-    buildId,
-    (input, init) => net.fetch(input instanceof URL ? input.toString() : input, init)
+  const runtimeClient = await startOrConnectSharedRuntime(dataDirectory);
+  state.runtimeClient = runtimeClient;
+  ipcMain.removeHandler("contentferry:runtime-request");
+  ipcMain.handle("contentferry:runtime-request", async (event, input: unknown) => {
+    const senderFrame = event.senderFrame;
+    if (!state.mainWindow || state.mainWindow.isDestroyed() || event.sender !== state.mainWindow.webContents ||
+        !senderFrame || senderFrame !== event.sender.mainFrame || !isTrustedRendererUrl(senderFrame.url) ||
+        senderFrame.url !== state.mainWindow.webContents.getURL()) {
+      throw new Error("当前窗口无权访问文渡运行时。");
+    }
+    if (typeof input !== "object" || input === null) throw new Error("运行时请求参数无效。");
+    const { method, route, body } = input as { method?: unknown; route?: unknown; body?: unknown };
+    if ((method !== "GET" && method !== "POST" && method !== "PUT" && method !== "DELETE") || typeof route !== "string" || route.length > 2200) {
+      throw new Error("运行时请求参数无效。");
+    }
+    if (!isAllowedRendererRuntimeRequest(method, route)) throw new Error("此运行时操作尚未开放给文渡界面。");
+    if (body !== undefined && Buffer.byteLength(JSON.stringify(body), "utf8") > 2_100_000) throw new Error("运行时请求内容过大。");
+    return runtimeClient.request(method, route, body);
+  });
+  state.runtimeInfoLogger = (details, message) => console.info(message, details);
+  const legacyCredentialDecryptor = new ChromiumLegacyCredentialDecryptor(
+    path.join(app.getPath("userData"), "Local State"),
+    new WindowsDpapiExecutor()
   );
-  server.log.info({ buildId }, "文渡运行版本");
-  state.runtimeInfoLogger = (details, message) => server.log.info(details, message);
-  const accountRepository = new AccountRepository(database.connection);
-  let runtimeClosed = false;
+  const credentialMigrationOutcome = await migrateLegacyCredentials(
+    runtimeClient,
+    new ElectronCredentialVault(safeStorage, legacyCredentialDecryptor.decrypt.bind(legacyCredentialDecryptor)),
+    new WindowsDpapiCredentialVault(),
+    async (credentialCount) => {
+    const { response } = await dialog.showMessageBox({
+      type: "question",
+      title: "确认迁移旧账号凭据",
+      message: `检测到 ${credentialCount} 项使用旧版 Electron 加密的账号或应用凭据。`,
+      detail: "文渡会先备份内部数据库，再由本机运行时将凭据重新保护为当前 Windows 用户的 DPAPI 密文。明文只在迁移过程中短暂存在于文渡内存中，不会写入文件或发送给模型。选择“暂缓”会保留原凭据，但依赖这些凭据的后台发布和研究任务会继续暂停；你可以在下次启动时再次确认。",
+      buttons: ["备份并迁移", "暂缓"],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true
+    });
+    return response === 0;
+    },
+    (error, message) => state.runtimeInfoLogger?.({ error: error instanceof Error ? error.message : "unknown" }, message)
+  );
   state.runtimeShutdown = async () => {
-    if (runtimeClosed) return;
-    runtimeClosed = true;
-    try {
-      await Promise.race([
-        server.close(),
-        delay(3_000).then(() => { throw new Error("本地服务在 3 秒内未能完全关闭。"); })
-      ]);
-    } catch (error) {
-      console.warn("ContentFerry local service shutdown warning", error);
-    }
-    try {
-      database.close();
-    } catch (error) {
-      console.warn("ContentFerry database shutdown warning", error);
-    }
+    // The resident service outlives either client and remains available to Harness.
+    if (state.runtimeClient === runtimeClient) state.runtimeClient = undefined;
     state.runtimeInfoLogger = undefined;
-    if (state.runtimeDatabase === database) state.runtimeDatabase = undefined;
   };
 
   ipcMain.handle("contentferry:select-directory", async () => {
@@ -356,7 +481,10 @@ async function fullBootstrap(reuseExistingWindow: boolean): Promise<void> {
     // 读取成功后按账号持久化，弹窗再次打开时直接复用，无需重复抓取。
     if (typeof accountId === "string" && /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(accountId)) {
       try {
-        accountRepository.saveCnblogsOptions(accountId, options.categories, options.tags);
+        const response = await net.fetch(`http://127.0.0.1:4317/api/media-accounts/${accountId}/cnblogs-options`, {
+          method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(options)
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
       } catch (error) {
         state.runtimeInfoLogger?.({ accountId, error: error instanceof Error ? error.message : String(error) }, "保存博客园个人分类/Tag 失败");
       }
@@ -371,18 +499,7 @@ async function fullBootstrap(reuseExistingWindow: boolean): Promise<void> {
   });
   ipcMain.handle("contentferry:read-fiftyone-cto-categories", async (_event, accountId?: unknown) => {
     if (typeof accountId !== "string" || !/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(accountId)) throw new Error("缺少有效的 51CTO 账号标识。");
-    const account = accountRepository.requireAccount(accountId);
-    if (account.platform !== "51cto") throw new Error("该账号不是 51CTO 账号。");
-    const categories = await readFiftyoneCtoCategories(account, accountRepository, vault);
-    // 抓取成功后按账号持久化，弹窗再次打开时直接复用，无需重复抓取。
-    // cateOptionsByPid 保存「一级栏目 → 二级分类」的联动关系，供发布设置在切换栏目时刷新二级下拉。
-    try {
-      accountRepository.saveFiftyoneCtoOptions(accountId, categories.pidOptions, categories.cateOptions, categories.cateOptionsByPid);
-    } catch (error) {
-      state.runtimeInfoLogger?.({ accountId, error: error instanceof Error ? error.message : String(error) }, "保存 51CTO 分类选项失败");
-    }
-    // 连同抓取时的页面 DOM 调试结构一起返回，便于前端在选项为空时展示，供校准选择器。
-    return { pidOptions: categories.pidOptions, cateOptions: categories.cateOptions, cateOptionsByPid: categories.cateOptionsByPid, debug: categories.debug };
+    throw new Error("51CTO 分类抓取尚未迁移到共享运行时，请暂时在文渡桌面端的 51CTO 发布设置中重试。");
   });
   ipcMain.handle("contentferry:open-contentany", async () => {
     const window = await getOrCreateContentAnyWindow();
@@ -421,6 +538,26 @@ async function fullBootstrap(reuseExistingWindow: boolean): Promise<void> {
 
   if (!reuseExistingWindow || !state.mainWindow || state.mainWindow.isDestroyed()) {
     await createMainWindow();
+  }
+  if ((credentialMigrationOutcome.failedCredentials.length > 0 || credentialMigrationOutcome.retryRequired || credentialMigrationOutcome.deferred) && state.mainWindow && !state.mainWindow.isDestroyed()) {
+    const affectedAccounts = [...new Set(credentialMigrationOutcome.failedCredentials.flatMap(({ accountReferences }) => accountReferences.map(({ accountId, kind }) => `${accountId}（${kind}）`)))];
+    const migrationFailed = credentialMigrationOutcome.retryRequired;
+    await dialog.showMessageBox(state.mainWindow, {
+      type: "warning",
+      title: credentialMigrationOutcome.deferred ? "凭据迁移已暂缓" : migrationFailed ? "凭据迁移尚未完成" : "部分账号需要重新连接",
+      message: migrationFailed
+        ? "文渡已正常启动，但暂时无法确认所有旧凭据均已完成安全迁移。文章和其他账号数据未受影响。"
+        : credentialMigrationOutcome.deferred
+          ? "文渡已正常启动，旧凭据仍保持原样；依赖这些凭据的后台任务暂不恢复。"
+        : "有部分旧账号凭据无法安全迁移，其他文章和账号数据未受影响。",
+      detail: migrationFailed
+        ? `${affectedAccounts.length ? `涉及凭据：${affectedAccounts.join("、")}。` : ""}迁移失败时原凭据会保留；请重启文渡重试。若仍失败，再打开账号管理或相应设置重新连接账号。`
+        : credentialMigrationOutcome.deferred
+          ? "请在下次启动文渡时选择“备份并迁移”。若不再使用旧账号，也可以在账号管理中明确重新连接。"
+        : `${affectedAccounts.length ? `受影响凭据：${affectedAccounts.join("、")}` : "部分应用级凭据"}\n请打开账号管理或相应设置，明确重新连接这些账号。原凭据保持不变。`,
+      buttons: ["知道了"],
+      noLink: true
+    });
   }
 
 }

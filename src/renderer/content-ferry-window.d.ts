@@ -36,6 +36,7 @@ declare global {
   interface Window {
     contentFerry?: {
       apiBaseUrl: string;
+      runtimeRequest: (method: "GET" | "POST" | "PUT" | "DELETE", route: string, body?: unknown) => Promise<unknown>;
       selectDirectory: () => Promise<string | undefined>;
       selectImage: () => Promise<{ fileName: string; mimeType: string; base64: string } | undefined>;
       openZhuque: () => Promise<void>;

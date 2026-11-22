@@ -32,13 +32,24 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, "..");
 
-const PROBE_MS = 20_000;
+const DEFAULT_PROBE_MS = 20_000;
+const MAX_PROBE_MS = 120_000;
 
 function parseArgs(argv) {
-  const args = { releaseDir: path.join(projectRoot, "release") };
+  const args = {
+    releaseDir: path.join(projectRoot, "release"),
+    probeMs: DEFAULT_PROBE_MS
+  };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--release-dir" && argv[i + 1]) {
       args.releaseDir = path.resolve(argv[i + 1]);
+      i += 1;
+    } else if (argv[i] === "--probe-ms" && argv[i + 1]) {
+      const probeMs = Number(argv[i + 1]);
+      if (!Number.isSafeInteger(probeMs) || probeMs < 1_000 || probeMs > MAX_PROBE_MS) {
+        throw new Error(`--probe-ms must be an integer between 1000 and ${MAX_PROBE_MS}.`);
+      }
+      args.probeMs = probeMs;
       i += 1;
     }
   }
@@ -85,7 +96,7 @@ async function waitForBootReady(child, markerPath, deadline) {
 }
 
 async function main() {
-  const { releaseDir } = parseArgs(process.argv.slice(2));
+  const { releaseDir, probeMs } = parseArgs(process.argv.slice(2));
   const exe = findExecutable(releaseDir);
 
   if (!exe) {
@@ -95,7 +106,7 @@ async function main() {
   }
 
   console.log(`\x1b[36mBoot smoke test: ${exe}\x1b[0m`);
-  console.log("  Launching headless, waiting up to 20s for bootstrap to finish…");
+  console.log(`  Launching headless, waiting up to ${Math.ceil(probeMs / 1000)}s for bootstrap to finish…`);
 
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), "cf-boot-"));
   const markerPath = path.join(userDataDir, "boot-ready");
@@ -119,7 +130,7 @@ async function main() {
     spawnError = err;
   });
 
-  const { ready, exited, code } = await waitForBootReady(child, markerPath, Date.now() + PROBE_MS);
+  const { ready, exited, code } = await waitForBootReady(child, markerPath, Date.now() + probeMs);
 
   // Always clean up the launched process and its temp profile, regardless of
   // outcome. On Windows a GUI process may ignore SIGTERM, so also force-kill
