@@ -70,4 +70,57 @@ describe("AccountRepository 51CTO category options", () => {
     const account = accounts.requireAccount(accountId);
     expect(account.fiftyoneCtoCateOptionsByPid).toEqual({});
   });
+
+  it("removes the account credential mapping and encrypted secret when deleting an account", () => {
+    const { accounts, accountId } = setup();
+    const vault = {
+      encrypt: (value: string) => Buffer.from(`encrypted:${value}`),
+      decrypt: (value: Buffer) => value.toString().replace(/^encrypted:/u, "")
+    };
+    accounts.saveCredential(accountId, "cookie", "private-session-cookie", vault);
+
+    const secret = database?.connection.prepare(`SELECT s.id, s.encrypted_value
+      FROM account_credentials c JOIN credential_secrets s ON s.id = c.secret_id
+      WHERE c.account_id = ?`).get(accountId) as { id: string; encrypted_value: Buffer } | undefined;
+    expect(secret?.encrypted_value.toString()).toBe("encrypted:private-session-cookie");
+
+    accounts.deleteAccount(accountId);
+
+    expect(database?.connection.prepare("SELECT 1 FROM account_credentials WHERE account_id = ?").get(accountId)).toBeUndefined();
+    expect(database?.connection.prepare("SELECT 1 FROM credential_secrets WHERE id = ?").get(secret?.id)).toBeUndefined();
+    expect(() => accounts.requireAccount(accountId)).toThrow("Account not found.");
+  });
+
+  it("replaces an unreadable legacy credential when the user reconnects the account", () => {
+    const { accounts, accountId } = setup();
+    const legacyVault = {
+      encrypt: (value: string) => Buffer.from(`safe-storage:${value}`),
+      decrypt: () => { throw new Error("Legacy credential cannot be decrypted."); }
+    };
+    accounts.saveCredential(accountId, "fiftyone_cto_cookie", "legacy-placeholder", legacyVault);
+    const legacyMapping = database?.connection.prepare(`SELECT c.secret_id AS secretId, s.encrypted_value AS encryptedValue
+      FROM account_credentials c JOIN credential_secrets s ON s.id = c.secret_id
+      WHERE c.account_id = ? AND c.credential_kind = ?`).get(accountId, "fiftyone_cto_cookie") as
+      { secretId: string; encryptedValue: Buffer } | undefined;
+    expect(legacyMapping?.encryptedValue.toString()).toBe("safe-storage:legacy-placeholder");
+
+    const currentVault = {
+      encrypt: (value: string) => Buffer.from(`dpapi:${value}`),
+      decrypt: (value: Buffer) => {
+        const stored = value.toString();
+        if (!stored.startsWith("dpapi:")) throw new Error("Unexpected legacy ciphertext.");
+        return stored.slice("dpapi:".length);
+      }
+    };
+    accounts.saveCredential(accountId, "fiftyone_cto_cookie", "reconnected-placeholder", currentVault);
+
+    const currentMapping = database?.connection.prepare(`SELECT c.secret_id AS secretId, s.encrypted_value AS encryptedValue
+      FROM account_credentials c JOIN credential_secrets s ON s.id = c.secret_id
+      WHERE c.account_id = ? AND c.credential_kind = ?`).get(accountId, "fiftyone_cto_cookie") as
+      { secretId: string; encryptedValue: Buffer } | undefined;
+    expect(currentMapping?.secretId).toBe(legacyMapping?.secretId);
+    expect(currentMapping?.encryptedValue.toString()).toBe("dpapi:reconnected-placeholder");
+    expect(currentVault.decrypt(currentMapping!.encryptedValue)).toBe("reconnected-placeholder");
+    expect(accounts.credentialStatus(accountId, currentVault).fiftyoneCtoCookieConfigured).toBe(true);
+  });
 });

@@ -1,6 +1,6 @@
 import { lazy, startTransition, Suspense, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { apiBase, platformName, request } from "../api";
+import { apiBase, loadSharedResearchSources, loadWechatImageMaterialData, platformName, request } from "../api";
 import { extractMarkdownImages, isLocalArticleImageSource, renderPhonePreview, replaceMarkdownImageReference, resolveArticleImageUrl } from "../markdown-preview";
 import { locateMarkdownSelection } from "../markdown-selection";
 import { markdownOffsetAtTextareaTop, readImageUrl, scrollEditorToHeading, scrollTextareaToMarkdownOffset } from "../utils";
@@ -19,7 +19,7 @@ import { reconcileMarkdownAfterSave } from "./article-save-state";
 import { resolveLoadedCoverPrompt } from "./article-settings-state";
 import { resolveAwenAttentionNotice, resolvePendingEditSuggestion } from "./awen-attention";
 import { reconcileAwenSuggestionSaveState } from "./awen-suggestion-save-state";
-import type { AppSettingsContract, RootState, AccountPlatform, AccountProfile, MediaAccount, ContentSourcePreview, ContentSourceArticle, ContentProject, ContentBrief, ResearchSource, ContentResearch, TitleSuggestion, ContentOutline, ContentDraft, ContentGenerationReview, ArticlePracticeTask, ContentReview, WechatPublishJob, CsdnChannelDraft, CsdnPublishJob, CnblogsChannelDraft, CnblogsPublishJob, CnblogsPublishOptions, JuejinChannelDraft, JuejinPublishJob, JuejinPublishOptions, ChannelAction, ChannelRow, WechatCredentialStatus, WechatMaterial, SelectedImage, ArticleSettings, ModelProviderId, ModelConnection, WebSearchSettings, ManagedSkill, SkillFileContent, ArticleChatSuggestion, ArticleChatMessage, ZhuqueReport, ContentAnyReference, RuntimeLogEntry, RuntimeLogResponse, AgentMemoryRecord, AgentMemoryCandidateRecord, TemporaryResearchResult, TemporaryResearchScope, ImageSearchResultItem, ImageSearchHistoryRecord, ArticleChatWorkflowResult, ToolWorkflowSnapshot, DraftRunEvent } from "../types";
+import type { AppSettingsContract, RootState, AccountPlatform, AccountProfile, MediaAccount, ContentSourcePreview, ContentSourceArticle, ContentProject, ContentBrief, ResearchSource, TitleSuggestion, ContentOutline, ContentDraft, ContentGenerationReview, ArticlePracticeTask, ContentReview, WechatPublishJob, CsdnChannelDraft, CsdnPublishJob, CnblogsChannelDraft, CnblogsPublishJob, CnblogsPublishOptions, JuejinChannelDraft, JuejinPublishJob, JuejinPublishOptions, ChannelAction, ChannelRow, WechatCredentialStatus, WechatMaterial, SelectedImage, ArticleSettings, ModelProviderId, ModelConnection, WebSearchSettings, ManagedSkill, SkillFileContent, ArticleChatSuggestion, ArticleChatMessage, ZhuqueReport, ContentAnyReference, RuntimeLogEntry, RuntimeLogResponse, AgentMemoryRecord, AgentMemoryCandidateRecord, TemporaryResearchResult, TemporaryResearchScope, ImageSearchResultItem, ImageSearchHistoryRecord, ArticleChatWorkflowResult, ToolWorkflowSnapshot, DraftRunEvent } from "../types";
 
 type ArticleSaveResult = { success: boolean; markdown?: string; error?: string; sourceArticlePath?: string };
 type ArticleResearchLink = { id: string; claimText: string; supportingExcerpt: string; sourceTitle: string; sourceUrl: string; retrievedAt: string; status: "pending_author" | "confirmed" | "rejected" | "needs_recheck" };
@@ -225,8 +225,8 @@ export function ArticleWorkspace({
   useEffect(() => {
     if (!projectId || leftTool !== "sources") return;
     let cancelled = false;
-    void request<ContentResearch>(`/content-projects/${projectId}/research`)
-      .then((research) => { if (!cancelled) setSavedResearchSources(research.sources); })
+    void loadSharedResearchSources(projectId)
+      .then((sources) => { if (!cancelled) setSavedResearchSources(sources); })
       .catch(() => { if (!cancelled) setSavedResearchSources([]); });
     return () => { cancelled = true; };
   }, [projectId, leftTool]);
@@ -1118,8 +1118,10 @@ export function ArticleWorkspace({
     }
   };
   const chooseSettingsMaterial = async (material: WechatMaterial) => {
-    const url = `${apiBase}/integrations/wechat/accounts/${articleSettings.accountId}/materials/images/${encodeURIComponent(material.mediaId)}`;
-    await cropExistingCover(url, material.name || "微信素材.png");
+    const accountId = articleSettings.accountId;
+    if (!accountId) return;
+    const dataUrl = await loadWechatImageMaterialData(accountId, material.mediaId);
+    await cropExistingCover(dataUrl, material.name || "微信素材.png");
   };
   const generateSettingsCover = async () => {
     if (!sourceArticlePath && !projectId) return;
@@ -1810,7 +1812,7 @@ export function ArticleWorkspace({
             </details>
             <button type="button" className="secondary-button" onClick={() => void chooseArticleCover()}>选择本地图片并裁剪</button>
             {coverCandidates.length > 0 && <details><summary>从正文图片选择</summary><div className="article-cover-choices">{coverCandidates.map((image, index) => <button type="button" key={`${image.src}-${index}`} onClick={() => void cropExistingCover(resolveArticleImageUrl(image.src, assetContextId, sourceArticlePath), image.alt || `正文图片-${index + 1}.png`, image.src.startsWith("./") ? image.src : undefined)}><img src={resolveArticleImageUrl(image.src, assetContextId, sourceArticlePath)} alt={image.alt || "正文图片"} /><small>选择并裁剪</small></button>)}</div></details>}
-            {articleSettings.accountId && accounts.find((account) => account.id === articleSettings.accountId)?.platform === "wechat_official" && <details><summary>从微信素材库选择</summary><button type="button" className="secondary-button" onClick={() => void loadSettingsMaterials()} disabled={settingsCoverBusy}>加载最近图片</button>{settingsMaterials.length > 0 && <div className="article-cover-choices">{settingsMaterials.map((material) => <button type="button" key={material.mediaId} onClick={() => void chooseSettingsMaterial(material)}><img src={`${apiBase}/integrations/wechat/accounts/${articleSettings.accountId}/materials/images/${encodeURIComponent(material.mediaId)}`} alt={material.name || "微信素材"} /><small>{material.name || "未命名图片"}</small></button>)}</div>}</details>}
+            {articleSettings.accountId && accounts.find((account) => account.id === articleSettings.accountId)?.platform === "wechat_official" && <details><summary>从微信素材库选择</summary><button type="button" className="secondary-button" onClick={() => void loadSettingsMaterials()} disabled={settingsCoverBusy}>加载最近图片</button>{settingsMaterials.length > 0 && <div className="article-cover-choices">{settingsMaterials.map((material) => <button type="button" key={material.mediaId} onClick={() => void chooseSettingsMaterial(material)}><img src={material.url || ""} alt={material.name || "微信素材"} /><small>{material.name || "未命名图片"}</small></button>)}</div>}</details>}
           </div>
           <button type="button" onClick={() => void persistArticleSettings()} disabled={busy}>保存发布设置</button>
           <p className="hint">{channelHandoffPlatform

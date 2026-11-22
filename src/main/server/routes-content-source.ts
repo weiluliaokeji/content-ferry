@@ -47,6 +47,11 @@ export function registerContentSourceRoutes(ctx: ServerContext): void {
     return { rootPath: contentSources.setSource(workspace.id, input.rootPath, input.sourceType, input.pattern), sourceType: input.sourceType };
   });
 
+  server.post("/api/content-source/preview-candidate", async (request) => {
+    const input = contentSourceInput.parse(request.body);
+    return contentSources.previewDirectory(input.rootPath, input.sourceType, input.pattern);
+  });
+
   server.get("/api/content-source/preview", async () => {
     const workspace = accounts.getOrCreateDefaultWorkspace();
     return contentSources.preview(workspace.id);

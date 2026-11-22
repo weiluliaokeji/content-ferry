@@ -4,6 +4,8 @@ import type { CnblogsPublishJob, CsdnPublishJob, FiftyoneCtoPublishJob, JuejinPu
 export const WECHAT_JOB_STATUS_PRIORITY: Record<WechatPublishJob["status"], number> = {
   published: 5,
   submitted: 4,
+  needs_manual_reconciliation: 3.5,
+  draft_creating: 3.2,
   draft_ready: 3,
   browser_editing: 2,
   cancelled: 1,
@@ -19,8 +21,10 @@ export function bestWechatJob(jobs: WechatPublishJob[], predicate: (job: WechatP
 }
 
 export function wechatJobLabel(job: WechatPublishJob): string {
+  if (job.status === "draft_creating") return "正在创建微信草稿";
   if (job.status === "draft_ready") return "微信草稿已创建，等待人工预览";
   if (job.status === "browser_editing") return "等待你在微信后台核对设置并发布";
+  if (job.status === "needs_manual_reconciliation") return "提交结果不确定，请先到微信后台核对";
   if (job.status === "failed") return "提交失败，可查看原因后重试";
   if (job.status === "published") return "微信已确认发布完成";
   if (job.status === "cancelled") return "已人工标记为取消发布";

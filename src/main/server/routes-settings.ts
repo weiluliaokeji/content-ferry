@@ -1,7 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
 import { TavilyProvider } from "../ai/web-search";
-import { loadAppSettings, saveAppSettings } from "../config/first-run";
 import {
   credentialInput, modelConnectionInput, modelCustomConnectionInput, modelProviderSchema, skillFileInput,
   skillFileQuery, skillInput, tavilySettingsInput, tavilyTestInput
@@ -17,8 +16,8 @@ function currentAwenProvider(ctx: Pick<ServerContext, "skills">): string {
   return ctx.skills?.list().find((skill) => skill.id === "awen-assistant")?.provider ?? "openai_codex";
 }
 
-function imageReviewSettings(ctx: Pick<ServerContext, "skills" | "modelConnections">) {
-  const settings = loadAppSettings();
+function imageReviewSettings(ctx: Pick<ServerContext, "skills" | "modelConnections" | "runtimeSettings">) {
+  const settings = ctx.runtimeSettings.load();
   const currentProvider = currentAwenProvider(ctx);
   const provider = settings.imageReviewMode === "specific"
     ? settings.imageReviewProvider
@@ -34,7 +33,7 @@ function imageReviewSettings(ctx: Pick<ServerContext, "skills" | "modelConnectio
 }
 
 export function registerSettingsRoutes(ctx: ServerContext): void {
-  const { server, accounts, appCredentials, getTavilyApiKey, modelConnections, skills, coverGenerator } = ctx;
+  const { server, accounts, appCredentials, getTavilyApiKey, modelConnections, skills, coverGenerator, runtimeSettings } = ctx;
 
   server.get("/api/settings/modelscope", async () => ({ configured: appCredentials.configured("modelscope_api_key") }));
 
@@ -76,7 +75,7 @@ export function registerSettingsRoutes(ctx: ServerContext): void {
         return reply.code(400).send({ error: "该模型连接当前不支持图片输入，不能用于图片初审。" });
       }
     }
-    saveAppSettings({ imageReviewMode: input.mode, imageReviewProvider: provider });
+    runtimeSettings.save({ imageReviewMode: input.mode, imageReviewProvider: provider });
     return imageReviewSettings(ctx);
   });
 
@@ -85,7 +84,7 @@ export function registerSettingsRoutes(ctx: ServerContext): void {
     tavilyCredentialSource: appCredentials.configured("web_search:tavily_api_key")
       ? "local"
       : process.env.TAVILY_API_KEY?.trim() ? "environment" : "none",
-    researchProxyUrl: loadAppSettings().researchProxyUrl?.trim() ?? ""
+    researchProxyUrl: runtimeSettings.load().researchProxyUrl?.trim() ?? ""
   }));
 
   server.put("/api/web-search/tavily", async (request) => {
@@ -119,11 +118,11 @@ export function registerSettingsRoutes(ctx: ServerContext): void {
   });
   server.put("/api/web-search/proxy", async (request) => {
     const { proxyUrl } = researchProxyInput.parse(request.body);
-    saveAppSettings({ researchProxyUrl: proxyUrl });
-    return { researchProxyUrl: loadAppSettings().researchProxyUrl?.trim() ?? "" };
+    runtimeSettings.save({ researchProxyUrl: proxyUrl });
+    return { researchProxyUrl: runtimeSettings.load().researchProxyUrl?.trim() ?? "" };
   });
   server.delete("/api/web-search/proxy", async () => {
-    saveAppSettings({ researchProxyUrl: "" });
+    runtimeSettings.save({ researchProxyUrl: "" });
     return { researchProxyUrl: "" };
   });
 

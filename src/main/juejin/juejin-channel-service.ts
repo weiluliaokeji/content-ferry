@@ -11,6 +11,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { renderMermaidBlocks } from "../publishing/mermaid-markdown";
+import type { MermaidRenderer } from "../publishing/mermaid-markdown";
 // 掘金收 Markdown 原文且不支持 Obsidian 的 `==高亮==` 语法（typora/CSDN 支持），
 // 但支持行内 <mark>，因此提交前统一转换。
 import { convertHighlightMarkdown } from "../../shared/markdown-highlight";
@@ -163,7 +164,8 @@ export class JuejinChannelService {
     private readonly modelProvider: ModelProvider,
     private readonly assetStore?: LocalAssetStore,
     private readonly fetcher: FetchLike = fetch,
-    publishTasks?: PublishTaskModule
+    publishTasks?: PublishTaskModule,
+    private readonly mermaidRenderer?: MermaidRenderer
   ) {
     this.publishTasks = publishTasks ?? new PublishTaskModule(db);
     this.publishTasks.registerAdapter({
@@ -437,6 +439,9 @@ export class JuejinChannelService {
   createPublishJob(channelDraftId: string, options?: { categoryId?: string; tagIds?: string[] }): JuejinPublishJob {
     const draft = this.requireDraft(channelDraftId);
     if (draft.status !== "approved") throw new JuejinChannelError("请先审核并冻结掘金渠道稿，再创建发布任务。");
+    const unresolved = this.db.prepare(`SELECT id FROM juejin_publish_jobs
+      WHERE channel_draft_id = ? AND status = 'needs_manual_reconciliation' LIMIT 1`).get(draft.id) as { id: string } | undefined;
+    if (unresolved) throw new JuejinChannelError("该渠道稿已有结果待人工核实的发布任务。请先核对平台并完成状态校正，再决定是否重试。");
     const publishOptions = { categoryId: options?.categoryId ?? "", tagIds: normalizeJuejinTagIds(options?.tagIds ?? []) };
     const renderedPackageHash = computePublishSnapshotHash({
       platform: "juejin",
@@ -458,10 +463,17 @@ export class JuejinChannelService {
       let foundJob = mapJob(found);
       if (isRetryablePublishStatus(foundJob.lifecycleStatus)) {
         if (foundJob.status === "failed") {
-          foundJob = this.transitionJob(foundJob, "draft_creating", {
-            statusNote: "正在重新创建掘金草稿。",
-            errorMessage: null
-          });
+          if (foundJob.remoteContentId) {
+            foundJob = this.transitionJob(foundJob, "draft_created", {
+              statusNote: "已核实并恢复现有掘金草稿，请再次检查后确认公开。",
+              errorMessage: null
+            });
+          } else {
+            foundJob = this.transitionJob(foundJob, "draft_creating", {
+              statusNote: "正在重新创建掘金草稿。",
+              errorMessage: null
+            });
+          }
         }
         if (foundJob.status === "queued" || foundJob.status === "draft_creating" || foundJob.status === "needs_credentials") {
           this.publishOptionsCache.set(foundJob.id, publishOptions);
@@ -661,6 +673,7 @@ export class JuejinChannelService {
       }, syncLifecycle);
     }
 
+    let remoteDraftRequestDispatched = false;
     try {
       const draft = this.requireDraft(job.channelDraftId);
       const options = this.publishOptionsCache.get(job.id) ?? { categoryId: "", tagIds: [] };
@@ -674,6 +687,7 @@ export class JuejinChannelService {
       const uploader = new JuejinImageUploader({ cookie, fetcher: this.fetcher });
       const mermaidMarkdown = await renderMermaidBlocks(draft.markdown, {
         uploadImage: async (png) => (await uploader.uploadImage(png)).url,
+        renderer: this.mermaidRenderer,
         onError: (source, error) => {
           const reason = error instanceof Error ? error.message : typeof error === "object" && error !== null ? JSON.stringify(error, Object.getOwnPropertyNames(error)) : String(error);
           console.error(`[juejin] mermaid 渲染失败，已保留原始代码块：${reason}（源码长度 ${source.length}）`);
@@ -733,6 +747,11 @@ export class JuejinChannelService {
         editType: 10
       };
 
+      job = this.transitionJob(job, "needs_manual_reconciliation", {
+        statusNote: "掘金草稿创建请求已发送，正在等待平台确认；如中断请先核对后台。",
+        errorMessage: null
+      }, syncLifecycle);
+      remoteDraftRequestDispatched = true;
       const result = await client.createDraft(payload);
       // 草稿阶段展示掘金草稿编辑页（draftUrl），不要用 /post/{article_id}
       // （该页只有公开后才存在，草稿阶段打开会 404/空白）。
@@ -749,6 +768,12 @@ export class JuejinChannelService {
         return this.transitionJob(job, "needs_credentials", {
           statusNote: `掘金凭据校验失败：${reason}`,
           errorMessage: reason
+        }, syncLifecycle);
+      }
+      if (remoteDraftRequestDispatched && (!(error instanceof JuejinApiError) || error.outcomeUncertain)) {
+        return this.transitionJob(job, "needs_manual_reconciliation", {
+          statusNote: `掘金草稿创建结果不确定，请先核对掘金后台：${reason}`,
+          errorMessage: null
         }, syncLifecycle);
       }
       return this.transitionJob(job, "failed", {

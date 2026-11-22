@@ -15,6 +15,7 @@ import { uploadCnblogsImages } from "./cnblogs-image-uploader";
 // 行内 <mark>，平台渲染器会保留该标签。
 import { convertHighlightMarkdown } from "../../shared/markdown-highlight";
 import { renderMermaidBlocks } from "../publishing/mermaid-markdown";
+import type { MermaidRenderer } from "../publishing/mermaid-markdown";
 import {
   buildPublishIdempotencyKey,
   computePublishSnapshotHash,
@@ -142,7 +143,8 @@ export class CnblogsChannelService {
     private readonly modelProvider: ModelProvider,
     private readonly assetStore?: LocalAssetStore,
     private readonly fetcher: FetchLike = fetch,
-    publishTasks?: PublishTaskModule
+    publishTasks?: PublishTaskModule,
+    private readonly mermaidRenderer?: MermaidRenderer
   ) {
     this.publishTasks = publishTasks ?? new PublishTaskModule(db);
     this.publishTasks.registerAdapter({
@@ -314,12 +316,15 @@ export class CnblogsChannelService {
 
   /**
    * 创建发布任务（幂等）。任务创建后立即在后台执行两段式第一步：
-   * newPost(publish=false) 创建博客园草稿。终态任务（published / cancelled /
-   * needs_manual_reconciliation）不复用，改用带 retry 后缀的新幂等键重新开始。
+   * newPost(publish=false) 创建博客园草稿。存在尚未核实的同渠道稿任务时必须
+   * 先人工校正，避免以新幂等键重复创建平台草稿。
    */
   createPublishJob(channelDraftId: string, options?: CnblogsPublishOptions): CnblogsPublishJob {
     const draft = this.requireDraft(channelDraftId);
     if (draft.status !== "approved") throw new CnblogsChannelError("请先审核并冻结博客园渠道稿，再创建发布任务。");
+    const unresolved = this.db.prepare(`SELECT id FROM cnblogs_publish_jobs
+      WHERE channel_draft_id = ? AND status = 'needs_manual_reconciliation' LIMIT 1`).get(draft.id) as { id: string } | undefined;
+    if (unresolved) throw new CnblogsChannelError("该渠道稿已有结果待人工核实的发布任务。请先核对平台并完成状态校正，再决定是否创建新任务。");
     const publishOptions = options ?? {};
     const renderedPackageHash = computePublishSnapshotHash({
       platform: "cnblogs",
@@ -342,12 +347,19 @@ export class CnblogsChannelService {
       if (isRetryablePublishStatus(foundJob.lifecycleStatus)) {
         // 上次卡在草稿创建前的可重试态：保存发布选项并重新触发后台草稿创建。
         if (foundJob.status === "failed") {
-          // 重试前先落库切回进行中状态：前端轮询 active 列表不含 failed，
-          // 若不先转 draft_creating，前端拿到 failed 不会启动轮询，后台异步成功后 UI 仍停留在失败态。
-          foundJob = this.transitionJob(foundJob, "draft_creating", {
-            statusNote: "正在重新创建博客园草稿。",
-            errorMessage: null
-          });
+          if (foundJob.remoteContentId) {
+            // 人工核实后若确认远端草稿仍存在，复用其 post id；重复 newPost 会留下孤立草稿。
+            foundJob = this.transitionJob(foundJob, "draft_created", {
+              statusNote: "已核实并恢复现有博客园草稿，请再次检查后确认公开。",
+              errorMessage: null
+            });
+          } else {
+            // 没有已知远端草稿时，恢复准备阶段；先落库，避免 UI 停留在 failed。
+            foundJob = this.transitionJob(foundJob, "draft_creating", {
+              statusNote: "正在重新创建博客园草稿。",
+              errorMessage: null
+            });
+          }
         }
         if (foundJob.status === "queued" || foundJob.status === "draft_creating" || foundJob.status === "needs_credentials") {
           this.publishOptionsCache.set(foundJob.id, publishOptions);
@@ -557,11 +569,17 @@ export class CnblogsChannelService {
       }, syncLifecycle);
     }
 
+    let remoteDraftRequestDispatched = false;
     try {
       const blog = await this.resolveBlog(account, credentials);
       const payload = await this.buildPostPayload(job, blog, credentials);
       this.payloadCache.set(job.id, payload);
       const client = this.clientFor(blog.blogName);
+      job = this.transitionJob(job, "needs_manual_reconciliation", {
+        statusNote: "博客园草稿创建请求已发送，正在等待平台确认；如中断请先核对后台。",
+        errorMessage: null
+      }, syncLifecycle);
+      remoteDraftRequestDispatched = true;
       const postId = await client.newPost(blog.blogId, credentials.username, credentials.apiKey, payload, false);
       return this.transitionJob(job, "draft_created", {
         remoteContentId: postId,
@@ -577,7 +595,12 @@ export class CnblogsChannelService {
           errorMessage: reason
         }, syncLifecycle);
       }
-      // 图片上传失败（failedAssets 明细）、newPost fault、网络异常等一律记为 failed，可重试。
+      if (remoteDraftRequestDispatched && (!(error instanceof CnblogsApiError) || error.outcomeUncertain)) {
+        return this.transitionJob(job, "needs_manual_reconciliation", {
+          statusNote: `博客园草稿创建结果不确定，请先核对博客园后台：${reason}`,
+          errorMessage: null
+        }, syncLifecycle);
+      }
       return this.transitionJob(job, "failed", {
         statusNote: `创建博客园草稿失败：${reason}`,
         errorMessage: reason
@@ -708,6 +731,7 @@ export class CnblogsChannelService {
         });
         return result.url;
       },
+      renderer: this.mermaidRenderer,
       onError: (source, error) => {
         const reason = error instanceof Error ? error.message : typeof error === "object" && error !== null ? JSON.stringify(error, Object.getOwnPropertyNames(error)) : String(error);
         console.error(`[cnblogs] mermaid 渲染失败，已保留原始代码块：${reason}\n源码前 120 字：${source.slice(0, 120)}`);

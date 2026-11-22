@@ -348,6 +348,42 @@ describe("JuejinChannelService", () => {
     expect(calls.filter((call) => call.endpoint === "article_draft/create")).toHaveLength(2);
   });
 
+  it("blocks blind retry while uncertain and reuses a verified existing remote draft", async () => {
+    const { account, service, calls } = setupHarness();
+    const draft = await service.createFromSource({ accountId: account.id, relativePath: "posts/source/index.md", generationMode: "source" });
+    const approved = service.approveDraft(draft.id);
+    const first = service.createPublishJob(approved.id, { tagIds: ["tag-1"] });
+    await waitForJob(service, first.id, "draft_created");
+
+    service.recordSubmission(first.id, {
+      remoteUrl: null,
+      remoteContentId: null,
+      state: "needs_manual_reconciliation",
+      reason: "平台结果需要核对"
+    });
+    expect(() => service.createPublishJob(approved.id, { tagIds: ["tag-1"] })).toThrow(/先核对平台/);
+
+    service.correctStatus(first.id, "failed", "已在掘金后台确认未发布");
+    const retry = service.createPublishJob(approved.id, { tagIds: ["tag-1"] });
+    expect(retry.id).toBe(first.id);
+    expect(retry.status).toBe("draft_created");
+    expect(calls.filter((call) => call.endpoint === "article_draft/create")).toHaveLength(1);
+  });
+
+  it("locks a private draft create when the request outcome is uncertain", async () => {
+    const handlers = defaultHandlers({
+      "article_draft/create": () => new TypeError("socket closed after request dispatch")
+    });
+    const { account, service, calls } = setupHarness(handlers);
+    const draft = await service.createFromSource({ accountId: account.id, relativePath: "posts/source/index.md", generationMode: "source" });
+    const approved = service.approveDraft(draft.id);
+    const job = service.createPublishJob(approved.id);
+    const result = await waitForJob(service, job.id, "needs_manual_reconciliation");
+    expect(result.statusNote).toContain("请先核对掘金后台");
+    expect(() => service.createPublishJob(approved.id)).toThrow(/先核对平台/);
+    expect(calls.filter((call) => call.endpoint === "article_draft/create")).toHaveLength(1);
+  });
+
   it("enforces the UNIQUE constraint on idempotency_key at the database level", async () => {
     const { account, service, database: db } = setupHarness();
     const draft = await service.createFromSource({ accountId: account.id, relativePath: "posts/source/index.md", generationMode: "source" });
@@ -511,7 +547,7 @@ describe("JuejinChannelService", () => {
     expect(failed.errorMessage).toContain("参数错误");
   });
 
-  it("moves to failed on network errors and retries with the same job", async () => {
+  it("requires platform reconciliation after an uncertain remote draft request", async () => {
     let createFails = true;
     const { account, service, calls } = setupHarness(defaultHandlers({
       "article_draft/create": () => {
@@ -523,11 +559,13 @@ describe("JuejinChannelService", () => {
     const approved = service.approveDraft(draft.id);
 
     const job = service.createPublishJob(approved.id);
-    const failed = await waitForJob(service, job.id, "failed");
-    expect(failed.errorMessage).toContain("ECONNREFUSED");
+    const uncertain = await waitForJob(service, job.id, "needs_manual_reconciliation");
+    expect(uncertain.statusNote).toContain("请先核对掘金后台");
+    expect(() => service.createPublishJob(approved.id)).toThrow(/先核对平台/);
 
     // 网络恢复后重试：同一任务重新走草稿创建。
     createFails = false;
+    service.correctStatus(job.id, "failed", "已在掘金后台确认没有创建草稿");
     const retried = service.createPublishJob(approved.id);
     expect(retried.id).toBe(job.id);
     await waitForJob(service, job.id, "draft_created");

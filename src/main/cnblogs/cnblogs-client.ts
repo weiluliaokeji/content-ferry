@@ -13,7 +13,8 @@ export class CnblogsApiError extends Error {
   constructor(
     message: string,
     readonly faultCode?: number,
-    readonly faultString?: string
+    readonly faultString?: string,
+    readonly outcomeUncertain = false
   ) {
     super(message);
     this.name = "CnblogsApiError";
@@ -127,22 +128,22 @@ export class CnblogsClient {
       });
     } catch (cause) {
       if (controller.signal.aborted) {
-        throw new CnblogsApiError("请求博客园接口超时，请稍后重试。");
+        throw new CnblogsApiError("请求博客园接口超时，请稍后重试。", undefined, undefined, true);
       }
-      throw new CnblogsApiError(`无法连接博客园接口：${cause instanceof Error ? cause.message : "网络错误"}`);
+      throw new CnblogsApiError(`无法连接博客园接口：${cause instanceof Error ? cause.message : "网络错误"}`, undefined, undefined, true);
     } finally {
       clearTimeout(timer);
     }
 
     if (!response.ok) {
-      throw new CnblogsApiError(`博客园接口请求失败（HTTP ${response.status}）。`);
+      throw new CnblogsApiError(`博客园接口请求失败（HTTP ${response.status}）。`, undefined, undefined, response.status >= 500);
     }
     const text = await response.text();
     try {
       return this.parseResponse<T>(text);
     } catch (cause) {
       if (cause instanceof CnblogsApiError) throw cause;
-      throw new CnblogsApiError("博客园接口返回的 XML 无法解析。");
+      throw new CnblogsApiError("博客园接口返回的 XML 无法解析，请先核对平台状态。", undefined, undefined, true);
     }
   }
 

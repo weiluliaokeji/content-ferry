@@ -108,6 +108,42 @@ export function registerAccountsRoutes(ctx: ServerContext): void {
     };
   });
 
+  server.put("/api/media-accounts/:accountId/cnblogs-options", async (request, reply) => {
+    const params = z.object({ accountId: z.string().uuid() }).parse(request.params);
+    const body = z.object({ categories: z.array(z.string().max(200)).max(500), tags: z.array(z.string().max(200)).max(500) }).strict().parse(request.body);
+    accounts.saveCnblogsOptions(params.accountId, body.categories, body.tags);
+    return reply.code(204).send();
+  });
+
+  server.put("/api/media-accounts/:accountId/fiftyone-cto-options", async (request, reply) => {
+    const params = z.object({ accountId: z.string().uuid() }).parse(request.params);
+    const option = z.object({ value: z.string().max(200), label: z.string().max(300) }).strict();
+    const body = z.object({
+      pidOptions: z.array(option).max(500),
+      cateOptions: z.array(option).max(500),
+      cateOptionsByPid: z.record(z.string(), z.array(option).max(500)).default({})
+    }).strict().parse(request.body);
+    accounts.saveFiftyoneCtoOptions(params.accountId, body.pidOptions, body.cateOptions, body.cateOptionsByPid);
+    return reply.code(204).send();
+  });
+
+  server.put("/api/media-accounts/:accountId/wechat-collections", async (request, reply) => {
+    const params = z.object({ accountId: z.string().uuid() }).parse(request.params);
+    const body = z.object({ names: z.array(z.string().trim().min(1).max(80)).max(200) }).strict().parse(request.body);
+    const account = accounts.requireAccount(params.accountId);
+    if (account.platform !== "wechat_official") throw new Error("该账号不是微信公众号。");
+    const names = [...new Set(body.names)];
+    const insert = ctx.database.connection.prepare(`INSERT INTO wechat_collections
+      (account_id, name, wechat_collection_id, observed_at) VALUES (?, ?, NULL, ?)
+      ON CONFLICT(account_id, name) DO UPDATE SET observed_at = excluded.observed_at`);
+    const save = ctx.database.connection.transaction((items: string[]) => {
+      const observedAt = new Date().toISOString();
+      for (const name of items) insert.run(params.accountId, name, observedAt);
+    });
+    save(names);
+    return reply.code(204).send();
+  });
+
   server.delete("/api/media-accounts/:accountId", async (request, reply) => {
     const params = z.object({ accountId: z.string().uuid() }).parse(request.params);
     accounts.deleteAccount(params.accountId);

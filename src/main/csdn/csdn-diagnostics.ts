@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { app } from "electron";
 
 /** A file sink for CSDN browser-assist diagnostics. The packaged app disables
  * devtools (Ctrl+Shift+I), so instead of relying on the console we persist the
@@ -9,18 +8,14 @@ import { app } from "electron";
 
 let diagnosticsPath: string | undefined;
 
+/** Set the host-owned diagnostics path before publishing services are created. */
+export function configureCsdnDiagnosticsPath(filePath: string): void {
+  diagnosticsPath = path.resolve(filePath);
+}
+
 function resolvePath(): string {
   if (diagnosticsPath) return diagnosticsPath;
-  let base = process.cwd();
-  try {
-    if (typeof app.isReady === "function" && app.isReady()) {
-      base = app.getPath("userData");
-    } else {
-      base = process.env.APPDATA || process.env.HOME || process.cwd();
-    }
-  } catch {
-    base = process.cwd();
-  }
+  const base = process.env.APPDATA || process.env.HOME || process.cwd();
   diagnosticsPath = path.join(base, "csdn-assist-diagnostics.log");
   return diagnosticsPath;
 }

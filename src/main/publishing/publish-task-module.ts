@@ -188,17 +188,20 @@ export class PublishTaskModule {
    * Recover safe queued work and reconcile work that may have crossed an
    * external seam before the process stopped. No uncertain call is replayed.
    */
-  async recover(): Promise<{ scheduled: number; reconciled: number }> {
+  async recover(platforms?: readonly string[]): Promise<{ scheduled: number; reconciled: number }> {
     if (this.stopped) return { scheduled: 0, reconciled: 0 };
+    const allowedPlatforms = platforms ? new Set(platforms) : undefined;
     let scheduled = 0;
     let reconciled = 0;
     for (const task of this.lifecycle.listByStatuses(["queued"])) {
+      if (allowedPlatforms && !allowedPlatforms.has(task.platform)) continue;
       const adapter = this.adapters.get(task.platform);
       if (!adapter?.autoPrepare) continue;
       this.scheduleAutoPreparation(task.id);
       scheduled += 1;
     }
     for (const task of this.lifecycle.listByStatuses(["preparing", "submitting"])) {
+      if (allowedPlatforms && !allowedPlatforms.has(task.platform)) continue;
       if (!this.adapters.has(task.platform)) continue;
       await this.reconcile(task.id);
       reconciled += 1;

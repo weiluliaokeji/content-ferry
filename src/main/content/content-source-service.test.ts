@@ -90,6 +90,31 @@ describe("withSvgIntrinsicSize", () => {
   });
 });
 
+describe("ContentSourceService article creation", () => {
+  it("creates a titled article under the configured pattern and refuses to replace an existing article", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-article-create-"));
+    const database = openInMemoryDatabase();
+    try {
+      const accounts = new AccountRepository(database.connection);
+      const workspaceId = accounts.getOrCreateDefaultWorkspace().id;
+      const contentSources = new ContentSourceService(database.connection);
+      contentSources.setSource(workspaceId, root, "vitepress");
+
+      const article = contentSources.createArticle(workspaceId, "Harness 写作示例", "# Harness 写作示例\n\n首段内容。\n");
+      expect(article.relativePath).toBe("posts/Harness 写作示例/index.md");
+      expect(article.frontMatter).toContain("title: 'Harness 写作示例'");
+      expect(article.markdown).toContain("首段内容。");
+      expect(fs.readFileSync(path.join(root, article.relativePath), "utf8")).toContain("# Harness 写作示例");
+      const secondArticle = contentSources.createArticle(workspaceId, "Harness 写作示例", "不覆盖原文。\n");
+      expect(secondArticle.relativePath).not.toBe(article.relativePath);
+      expect(fs.readFileSync(path.join(root, article.relativePath), "utf8")).toContain("首段内容。");
+    } finally {
+      database.connection.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("ContentSourceService style sample article selection", () => {
   let database: ReturnType<typeof openInMemoryDatabase>;
   let sourceDirectory: string;

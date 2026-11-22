@@ -216,7 +216,17 @@ export class ContentSourceService {
   preview(workspaceId: string): ContentSourcePreview {
     const config = this.getSourceConfig(workspaceId);
     if (!config) throw new ContentSourceError("尚未设置文章库路径。");
-    const { rootPath, pattern } = config;
+    return this.previewDirectory(config.rootPath, config.sourceType, config.pattern);
+  }
+
+  /** Read-only onboarding preview for a candidate Markdown source; does not persist settings. */
+  previewDirectory(
+    candidateRootPath: string,
+    sourceType: ContentSourceType = "vitepress",
+    candidatePattern?: Partial<ArticlePathPattern>
+  ): ContentSourcePreview {
+    const rootPath = path.resolve(candidateRootPath);
+    const pattern = normalizePattern(sourceType, candidatePattern);
     this.requireReadableDirectory(rootPath);
 
     const files: string[] = [];
@@ -235,7 +245,7 @@ export class ContentSourceService {
     const allItems = articleFiles.map((filePath) => {
       const relativePath = path.relative(rootPath, filePath).split(path.sep).join("/");
       try {
-        const parsed = parseFrontMatter(fs.readFileSync(filePath, "utf8"), config.sourceType);
+        const parsed = parseFrontMatter(fs.readFileSync(filePath, "utf8"), sourceType);
         const fallbackCreatedAt = fs.statSync(filePath).birthtime.toISOString();
         return { relativePath, ...parsed, createdAt: parsed.createdAt ?? fallbackCreatedAt };
       } catch {
@@ -506,25 +516,54 @@ export class ContentSourceService {
     return { archivedCount };
   }
 
-  createArticle(workspaceId: string, title: string): ContentSourceArticle {
+  /** Create a new Markdown article and optionally seed its body without replacing another file. */
+  createArticle(workspaceId: string, title: string, markdown = `# ${title.trim()}`): ContentSourceArticle {
     const config = this.getSourceConfig(workspaceId);
     if (!config) throw new ContentSourceError("请先配置本地文章库，再新建文章。");
     const { rootPath, pattern } = config;
     this.requireReadableDirectory(rootPath);
-    const safeTitle = sanitizeArticleDirectoryName(title);
+    const normalizedTitle = title.trim();
+    if (!normalizedTitle || normalizedTitle.length > 200) throw new ContentSourceError("文章标题必须为 1 到 200 个字符。");
+    const safeTitle = sanitizeArticleDirectoryName(normalizedTitle);
     let directoryName = safeTitle;
     let suffix = 2;
     const articleRoot = path.join(rootPath, pattern.baseDir);
-    while (fs.existsSync(path.join(articleRoot, directoryName))) {
-      directoryName = `${safeTitle}-${suffix++}`;
+    fs.mkdirSync(articleRoot, { recursive: true });
+    const rootRealPath = fs.realpathSync(rootPath);
+    const articleRootRealPath = fs.realpathSync(articleRoot);
+    if (!isPathInside(rootRealPath, articleRootRealPath)) {
+      throw new ContentSourceError("文章目录解析到了已配置文章库之外，已停止创建。");
     }
-    const articleDirectory = path.join(articleRoot, directoryName);
-    fs.mkdirSync(path.join(articleDirectory, pattern.assetDir), { recursive: true });
+    let articleDirectory = "";
+    for (;;) {
+      articleDirectory = path.join(articleRoot, directoryName);
+      try {
+        fs.mkdirSync(articleDirectory);
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") {
+          throw new ContentSourceError("无法创建文章目录，请检查文章库权限后重试。", { cause: error });
+        }
+        directoryName = `${safeTitle}-${suffix++}`;
+      }
+    }
     const relativePath = toPortablePath(path.join(pattern.baseDir, directoryName, pattern.entryFile));
-    const created = formatLocalDateTime(new Date());
-    const publicationField = config.sourceType === "vitepress" ? "publish: false" : "status: draft";
-    const source = `---\ntitle: '${escapeYamlSingleQuoted(title.trim())}'\ncreated: '${created}'\ntags: []\n${publicationField}\n---\n\n# ${title.trim()}\n`;
-    fs.writeFileSync(path.join(articleDirectory, pattern.entryFile), source, { encoding: "utf8", flag: "wx" });
+    try {
+      if (pattern.assetDir) fs.mkdirSync(path.join(articleDirectory, pattern.assetDir));
+      const articleDirectoryRealPath = fs.realpathSync(articleDirectory);
+      if (!isPathInside(rootRealPath, articleDirectoryRealPath)) {
+        throw new ContentSourceError("文章目录解析到了已配置文章库之外，已停止创建。");
+      }
+      const created = formatLocalDateTime(new Date());
+      const publicationField = config.sourceType === "vitepress" ? "publish: false" : "status: draft";
+      const body = normalizeSavedMarkdown(markdown).replace(/^\s+/, "").replace(/\s+$/, "");
+      const source = `---\ntitle: '${escapeYamlSingleQuoted(normalizedTitle)}'\ncreated: '${created}'\ntags: []\n${publicationField}\n---\n\n${body}\n`;
+      fs.writeFileSync(path.join(articleDirectory, pattern.entryFile), source, { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      try { fs.rmSync(articleDirectory, { recursive: true, force: true }); }
+      catch { /* Keep the partial directory for manual recovery if Windows blocks its removal. */ }
+      throw new ContentSourceError("无法创建文章文件，请检查文章库权限后重试。", { cause: error });
+    }
     return this.getArticle(workspaceId, relativePath);
   }
 

@@ -57,10 +57,12 @@ export function registerWechatRoutes(ctx: ServerContext): void {
   server.patch("/api/integrations/wechat/jobs/:jobId/status", async (request) => {
     const params = z.object({ jobId: z.string().uuid() }).parse(request.params);
     const input = z.object({
-      status: z.enum(["published", "failed", "cancelled"]),
-      reason: z.string().trim().max(500)
+      confirmed: z.literal(true),
+      status: z.enum(["draft_ready", "published", "failed", "cancelled"]),
+      reason: z.string().trim().min(1).max(500),
+      draftMediaId: z.string().trim().min(1).max(256).optional()
     }).parse(request.body);
-    return wechat.correctStatus(params.jobId, input.status, input.reason);
+    return wechat.correctStatus(params.jobId, input.status, input.reason, input.draftMediaId);
   });
 
   server.get("/wechat/callback/:accountId", async (request, reply) => {

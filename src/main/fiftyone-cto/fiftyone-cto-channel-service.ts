@@ -14,6 +14,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { renderMermaidBlocks } from "../publishing/mermaid-markdown";
+import type { MermaidRenderer } from "../publishing/mermaid-markdown";
 import type Database from "better-sqlite3";
 import type { AccountRepository, MediaAccount } from "../accounts/account-repository";
 import { formatConfirmedAccountStylePrompt } from "../accounts/account-style-prompt";
@@ -149,7 +150,8 @@ export class FiftyoneCtoChannelService {
     private readonly modelProvider: ModelProvider,
     private readonly assetStore?: LocalAssetStore,
     private readonly fetcher: FetchLike = fetch,
-    publishTasks?: PublishTaskModule
+    publishTasks?: PublishTaskModule,
+    private readonly mermaidRenderer?: MermaidRenderer
   ) {
     this.publishTasks = publishTasks ?? new PublishTaskModule(db);
     this.publishTasks.registerAdapter({
@@ -451,6 +453,7 @@ export class FiftyoneCtoChannelService {
     let job = this.requireJob(jobId);
     if (job.status === "published") throw new FiftyoneCtoChannelError("该 51CTO 任务已发布，请勿重复提交。");
     if (job.status === "cancelled") throw new FiftyoneCtoChannelError("该 51CTO 任务已取消，无法确认公开。");
+    if (job.status === "needs_manual_reconciliation") throw new FiftyoneCtoChannelError("该 51CTO 任务结果不确定，请先核对平台并人工校正。");
     if (job.status === "queued" || job.status === "draft_creating" || job.status === "failed" || job.status === "needs_credentials") {
       await this.publishTasks.prepare(job.id);
       job = this.requireJob(job.id);
@@ -537,6 +540,7 @@ export class FiftyoneCtoChannelService {
     }
 
     let client: CTOClient;
+    let submitDispatched = false;
     try {
       client = this.buildClient(account);
     } catch (error) {
@@ -560,6 +564,7 @@ export class FiftyoneCtoChannelService {
       const uploader = new FiftyoneCtoImageUploader(cookie, this.fetcher);
       const mermaidMarkdown = await renderMermaidBlocks(draft.markdown, {
         uploadImage: (png, name) => uploader.upload(png, "image/png", name),
+        renderer: this.mermaidRenderer,
         onError: (source, error) => {
           const reason = error instanceof Error ? error.message : typeof error === "object" && error !== null ? JSON.stringify(error, Object.getOwnPropertyNames(error)) : String(error);
           console.error(`[51cto] mermaid 渲染失败，已保留原始代码块：${reason}\n源码前 120 字：${source.slice(0, 120)}`);
@@ -590,6 +595,11 @@ export class FiftyoneCtoChannelService {
       const html = mdToHtml51(imageResult.markdown);
       const tagsStr = (options.tags ?? []).join(",");
       const blogType = options.blogType ?? "1";
+      job = this.transitionJob(job, "needs_manual_reconciliation", {
+        statusNote: "51CTO 提交请求已发送，正在等待平台确认；如中断请先核对后台。",
+        errorMessage: null
+      }, syncLifecycle);
+      submitDispatched = true;
       const result = await client.post({
         title: draft.title.slice(0, 120),
         contentHtml: html,
@@ -613,6 +623,12 @@ export class FiftyoneCtoChannelService {
       const reason = messageOf(error);
       if (error instanceof FiftyoneCtoCredentialsError) {
         return this.transitionJob(job, "needs_credentials", { statusNote: `51CTO 凭据校验失败：${reason}`, errorMessage: reason }, syncLifecycle);
+      }
+      if (submitDispatched) {
+        return this.transitionJob(job, "needs_manual_reconciliation", {
+          statusNote: `51CTO 提交结果不确定，请先核对后台是否已发布：${reason}`,
+          errorMessage: null
+        }, syncLifecycle);
       }
       return this.transitionJob(job, "failed", { statusNote: `发布到 51CTO 失败：${reason}`, errorMessage: reason }, syncLifecycle);
     }

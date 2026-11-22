@@ -24,6 +24,7 @@ import { resolveCsdnImagesForBrowser, resolveCoverToDataUrl } from "./csdn-image
 import { appendArticleSignature } from "../publishing/article-signature";
 import { findChannelCrossPromotion } from "../publishing/channel-cross-promotion";
 import { renderMermaidBlocks } from "../publishing/mermaid-markdown";
+import type { MermaidRenderer } from "../publishing/mermaid-markdown";
 
 const csdnDraftSchema = {
   type: "object",
@@ -110,7 +111,8 @@ export class CsdnChannelService {
     private readonly contentSources: ContentSourceService,
     private readonly modelProvider: ModelProvider,
     private readonly assetStore?: LocalAssetStore,
-    publishTasks?: PublishTaskModule
+    publishTasks?: PublishTaskModule,
+    private readonly mermaidRenderer?: MermaidRenderer
   ) {
     this.publishTasks = publishTasks ?? new PublishTaskModule(db);
     this.publishTasks.registerAdapter({
@@ -380,6 +382,7 @@ export class CsdnChannelService {
     // 会把它和本地图片一起交给 CSDN 图床上传（CSDN 编辑器无法渲染裸 mermaid）。
     const mermaidMarkdown = await renderMermaidBlocks(draft.markdown, {
       uploadImage: (png, name) => Promise.resolve(`data:image/png;base64,${png.toString("base64")}`),
+      renderer: this.mermaidRenderer,
       onError: (source, error) => {
         const reason = error instanceof Error ? error.message : typeof error === "object" && error !== null ? JSON.stringify(error, Object.getOwnPropertyNames(error)) : String(error);
         console.error(`[csdn] mermaid 渲染失败，已保留原始代码块：${reason}\n源码前 120 字：${source.slice(0, 120)}`);

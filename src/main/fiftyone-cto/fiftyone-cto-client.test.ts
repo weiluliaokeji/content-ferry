@@ -54,6 +54,7 @@ describe("CTOClient CSRF cookie 对齐（修复 404 误判）", () => {
     // 1) 发布成功
     expect(result.status).toBe(1);
     expect(result.blogId).toBe("14909999");
+    expect(result.url).toBe("https://blog.51cto.com/u_123/14909999");
     // 2) POST 的 Cookie 头里 _csrf 已被当次 GET 下发的新鲜值覆盖（不再是 STALE）
     expect(postedCookieHeader).toContain("_csrf=FRESH_CSRF_COOKIE_XYZ");
     expect(postedCookieHeader).not.toContain("STALE_CSRF_FROM_GRAB");
@@ -81,9 +82,11 @@ describe("CTOClient CSRF cookie 对齐（修复 404 误判）", () => {
     }) as unknown as typeof fetch;
 
     const client = new CTOClient(storedCookie, fetcher);
-    await client.post({ title: "t", contentHtml: "<p>x</p>", tags: "", blogType: "1", pid: "", cateId: "" });
+    const result = await client.post({ title: "t", contentHtml: "<p>x</p>", tags: "", blogType: "1", pid: "", cateId: "" });
     // 至少不应抛错；存储串 _csrf 被原样保留
     expect(storedCookie).toContain("_csrf=ONLY_CSRF");
+    // 没有 uid 时不生成会误导用户的无效文章链接。
+    expect(result.url).toBeUndefined();
   });
 });
 

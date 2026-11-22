@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { loadAppSettings } from "../config/first-run";
+import type { AppSettings } from "../../shared/contracts";
 import type { ModelConnectionRepository } from "./model-connection-repository";
 import type { ModelProvider } from "./model-provider";
 import type { SkillRegistry } from "../skills/skill-registry";
@@ -48,7 +48,12 @@ export class ImageCandidateReviewService {
     private readonly imageSource: ImageReviewImageSource,
     private readonly provider: ModelProvider,
     private readonly modelConnections: ModelConnectionRepository,
-    private readonly skills?: SkillRegistry
+    private readonly skills?: SkillRegistry,
+    private readonly getSettings: () => Pick<AppSettings, "dataDir" | "imageReviewMode" | "imageReviewProvider"> = () => ({
+      dataDir: "",
+      imageReviewMode: "disabled",
+      imageReviewProvider: null
+    })
   ) {}
 
   async review(query: string, items: ImageSearchResultItem[]): Promise<ImageCandidateReviewResult> {
@@ -64,7 +69,7 @@ export class ImageCandidateReviewService {
       };
     }
 
-    const settings = loadAppSettings();
+    const settings = this.getSettings();
     const temporaryDirectory = path.join(settings.dataDir, "ai-sandbox", "image-review");
     try {
       await fs.mkdir(temporaryDirectory, { recursive: true });
@@ -126,7 +131,7 @@ export class ImageCandidateReviewService {
   }
 
   private resolveProvider(): string | null {
-    const settings = loadAppSettings();
+    const settings = this.getSettings();
     if (settings.imageReviewMode === "disabled") return null;
     if (settings.imageReviewMode === "specific") return settings.imageReviewProvider;
     return this.skills?.list().find((skill) => skill.id === "awen-assistant")?.provider ?? "openai_codex";

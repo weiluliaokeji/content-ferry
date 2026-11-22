@@ -1,6 +1,244 @@
-import { describe, expect, it } from "vitest";
-import { markdownToWechatHtml, rasterizeSvgToPng, removeDuplicateLeadingTitle } from "./wechat-publishing-service";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { WechatPublishingService, markdownToWechatHtml, rasterizeSvgToPng, removeDuplicateLeadingTitle } from "./wechat-publishing-service";
 import { renderMermaidBlocks } from "../publishing/mermaid-markdown";
+import { openInMemoryDatabase } from "../db/database";
+import { AccountRepository } from "../accounts/account-repository";
+import { ContentSourceService } from "../content/content-source-service";
+import type { CredentialVault } from "../security/credential-vault";
+
+const testVault: CredentialVault = {
+  encrypt: (value) => Buffer.from(`encrypted:${value}`),
+  decrypt: (value) => value.toString().replace("encrypted:", "")
+};
+
+describe("Wechat publish uncertainty recovery", () => {
+  it("allows manual backend follow-up after API submission fails when the private draft is linked", () => {
+    const database = openInMemoryDatabase();
+    try {
+      const accounts = new AccountRepository(database.connection);
+      const workspace = accounts.getOrCreateDefaultWorkspace();
+      const account = accounts.createAccount({ workspaceId: workspace.id, platform: "wechat_official", displayName: "公众号" });
+      const jobId = "b2c0df13-a8f4-4bc8-93a9-6e4f5e364210";
+      const now = new Date().toISOString();
+      database.connection.prepare(`INSERT INTO wechat_publish_jobs
+        (id, workspace_id, account_id, mode, title, draft_media_id, status, error_message, declare_original, enable_reward, is_ai_generated, collection_name, created_at, updated_at)
+        VALUES (?, ?, ?, 'publish', '接口提交失败的文章', 'existing-private-draft', 'failed', 'API returned 48001', 1, 0, 1, 'Harness 实测', ?, ?)`)
+        .run(jobId, workspace.id, account.id, now, now);
+
+      const service = new WechatPublishingService(database.connection, accounts, testVault);
+      expect(service.startBrowserAssistedPublishing(jobId)).toMatchObject({
+        status: "browser_editing",
+        draftMediaId: "existing-private-draft",
+        declareOriginal: true,
+        enableReward: false,
+        isAiGenerated: true,
+        collectionName: "Harness 实测"
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("does not allow manual follow-up for a failed WeChat task without a linked draft", () => {
+    const database = openInMemoryDatabase();
+    try {
+      const accounts = new AccountRepository(database.connection);
+      const workspace = accounts.getOrCreateDefaultWorkspace();
+      const account = accounts.createAccount({ workspaceId: workspace.id, platform: "wechat_official", displayName: "公众号" });
+      const jobId = "c3c0df13-a8f4-4bc8-93a9-6e4f5e364211";
+      const now = new Date().toISOString();
+      database.connection.prepare(`INSERT INTO wechat_publish_jobs
+        (id, workspace_id, account_id, mode, title, draft_media_id, status, created_at, updated_at)
+        VALUES (?, ?, ?, 'publish', '尚无草稿的文章', NULL, 'failed', ?, ?)`)
+        .run(jobId, workspace.id, account.id, now, now);
+
+      const service = new WechatPublishingService(database.connection, accounts, testVault);
+      expect(() => service.startBrowserAssistedPublishing(jobId)).toThrow("只有已创建的微信草稿可以进入微信后台人工完善流程。");
+    } finally {
+      database.close();
+    }
+  });
+
+  it("blocks status correction while draft creation is active", async () => {
+    const database = openInMemoryDatabase();
+    const sourceDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-wechat-active-draft-"));
+    try {
+      const accounts = new AccountRepository(database.connection);
+      const workspace = accounts.getOrCreateDefaultWorkspace();
+      const account = accounts.createAccount({ workspaceId: workspace.id, platform: "wechat_official", displayName: "公众号" });
+      accounts.saveCredential(account.id, "app_id", "test-app-id", testVault);
+      accounts.saveCredential(account.id, "app_secret", "test-app-secret", testVault);
+      const articleDirectory = path.join(sourceDirectory, "posts", "active");
+      fs.mkdirSync(articleDirectory, { recursive: true });
+      fs.writeFileSync(path.join(articleDirectory, "index.md"), "---\ntitle: 活跃请求\n---\n\n正文内容。", "utf8");
+      const contentSources = new ContentSourceService(database.connection);
+      contentSources.setSource(workspace.id, sourceDirectory);
+
+      let markDispatched!: () => void;
+      const dispatched = new Promise<void>((resolve) => { markDispatched = resolve; });
+      let finishDraftRequest!: (response: Response) => void;
+      const fetcher = vi.fn(async (input: string | URL | Request) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/cgi-bin/stable_token")) return new Response(JSON.stringify({ access_token: "test-token", expires_in: 7200 }), { status: 200 });
+        if (url.includes("/cgi-bin/draft/add")) {
+          markDispatched();
+          return new Promise<Response>((resolve) => { finishDraftRequest = resolve; });
+        }
+        throw new Error(`Unexpected WeChat request: ${url}`);
+      }) as unknown as typeof fetch;
+      const service = new WechatPublishingService(database.connection, accounts, testVault, undefined, contentSources, fetcher);
+      const operation = service.createSourceDraft({ accountId: account.id, relativePath: "posts/active/index.md", thumbMediaId: "cover-media" });
+      await dispatched;
+      const job = service.list(workspace.id)[0];
+      expect(job.status).toBe("draft_creating");
+      expect(() => service.correctStatus(job.id, "failed", "已核实草稿箱暂时没有该文章"))
+        .toThrow("微信草稿创建请求仍在当前运行时处理中。请等待请求结束后再核对，避免重复创建草稿。");
+
+      finishDraftRequest(new Response(JSON.stringify({ media_id: "active-media-id" }), { status: 200 }));
+      await expect(operation).resolves.toMatchObject({ status: "draft_ready", draftMediaId: "active-media-id" });
+    } finally {
+      database.close();
+      fs.rmSync(sourceDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("moves draft creation left unfinished by a prior runtime into manual reconciliation on startup", () => {
+    const database = openInMemoryDatabase();
+    try {
+      const accounts = new AccountRepository(database.connection);
+      const workspace = accounts.getOrCreateDefaultWorkspace();
+      const account = accounts.createAccount({ workspaceId: workspace.id, platform: "wechat_official", displayName: "公众号" });
+      const jobId = "162a0c57-252e-41f6-95bc-09d8a33a6fa8";
+      const now = new Date().toISOString();
+      database.connection.prepare(`INSERT INTO wechat_publish_jobs
+        (id, workspace_id, account_id, mode, title, draft_media_id, status, created_at, updated_at)
+        VALUES (?, ?, ?, 'draft', '中断任务', NULL, 'draft_creating', ?, ?)`)
+        .run(jobId, workspace.id, account.id, now, now);
+
+      const service = new WechatPublishingService(database.connection, accounts, testVault);
+      expect(service.getJob(jobId)).toMatchObject({ status: "needs_manual_reconciliation", statusNote: expect.stringContaining("运行时在草稿创建完成前中断") });
+      expect(service.listEvents(jobId)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ previousStatus: "preparing", newStatus: "needs_manual_reconciliation", reason: expect.stringContaining("运行时重启后") })
+      ]));
+    } finally {
+      database.close();
+    }
+  });
+
+  it("persists an uncertain private draft creation and blocks a duplicate request", async () => {
+    const database = openInMemoryDatabase();
+    const sourceDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "contentferry-wechat-source-"));
+    try {
+      const accounts = new AccountRepository(database.connection);
+      const workspace = accounts.getOrCreateDefaultWorkspace();
+      const account = accounts.createAccount({ workspaceId: workspace.id, platform: "wechat_official", displayName: "公众号" });
+      accounts.saveCredential(account.id, "app_id", "test-app-id", testVault);
+      accounts.saveCredential(account.id, "app_secret", "test-app-secret", testVault);
+      const articleDirectory = path.join(sourceDirectory, "posts", "source");
+      fs.mkdirSync(articleDirectory, { recursive: true });
+      fs.writeFileSync(path.join(articleDirectory, "index.md"), "---\ntitle: 测试文章\n---\n\n正文内容。", "utf8");
+      const contentSources = new ContentSourceService(database.connection);
+      contentSources.setSource(workspace.id, sourceDirectory);
+      const fetcher = vi.fn(async (input: string | URL | Request) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.includes("/cgi-bin/token")) {
+          return new Response(JSON.stringify({ access_token: "test-token", expires_in: 7200 }), { status: 200 });
+        }
+        throw new TypeError("socket closed after draft request dispatch");
+      }) as unknown as typeof fetch;
+      const service = new WechatPublishingService(database.connection, accounts, testVault, undefined, contentSources, fetcher);
+
+      await expect(service.createSourceDraft({ accountId: account.id, relativePath: "posts/source/index.md", thumbMediaId: "cover-media" }))
+        .rejects.toThrow("socket closed after draft request dispatch");
+      const jobs = service.list(workspace.id);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]).toMatchObject({ status: "needs_manual_reconciliation", sourceRelativePath: "posts/source/index.md" });
+      await expect(service.createSourceDraft({ accountId: account.id, relativePath: "posts/source/index.md", thumbMediaId: "cover-media" }))
+        .rejects.toThrow(/请先核对草稿箱/);
+      expect(service.list(workspace.id)).toHaveLength(1);
+
+      expect(() => service.correctStatus(jobs[0].id, "published", "草稿箱中仍是私密草稿"))
+        .toThrow("该任务尚未关联可发布的微信草稿，不能校正为已发布。");
+      expect(() => service.correctStatus(jobs[0].id, "draft_ready", "已核对草稿箱标题"))
+        .toThrow("恢复微信草稿需要提供已核实的草稿 media_id 和核实依据。请勿填写其他草稿的标识。");
+      expect(() => service.correctStatus(jobs[0].id, "failed", ""))
+        .toThrow("校正微信草稿创建结果需要填写核实依据。");
+      const recovered = service.correctStatus(jobs[0].id, "draft_ready", "公众号草稿箱中标题和账号均匹配", "verified-media-id");
+      expect(recovered).toMatchObject({ status: "draft_ready", draftMediaId: "verified-media-id", statusSource: "manual" });
+    } finally {
+      database.close();
+      fs.rmSync(sourceDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("treats an HTTP 5xx submission response as uncertain and blocks resubmission", async () => {
+    const database = openInMemoryDatabase();
+    try {
+      const accounts = new AccountRepository(database.connection);
+      const workspace = accounts.getOrCreateDefaultWorkspace();
+      const account = accounts.createAccount({ workspaceId: workspace.id, platform: "wechat_official", displayName: "公众号" });
+      accounts.saveCredential(account.id, "app_id", "test-app-id", testVault);
+      accounts.saveCredential(account.id, "app_secret", "test-app-secret", testVault);
+      const jobId = "2e27ec8e-82ba-4efb-9bb8-90bbce37a226";
+      const now = new Date().toISOString();
+      database.connection.prepare(`INSERT INTO wechat_publish_jobs
+        (id, workspace_id, account_id, mode, title, draft_media_id, status, created_at, updated_at)
+        VALUES (?, ?, ?, 'draft', '测试文章', 'media-id', 'draft_ready', ?, ?)`)
+        .run(jobId, workspace.id, account.id, now, now);
+      let requestCount = 0;
+      const fetcher = vi.fn(async () => {
+        requestCount += 1;
+        if (requestCount === 1) return new Response(JSON.stringify({ access_token: "test-token", expires_in: 7200 }), { status: 200 });
+        return new Response(JSON.stringify({ errcode: 0 }), { status: 503 });
+      }) as unknown as typeof fetch;
+      const service = new WechatPublishingService(database.connection, accounts, testVault, undefined, undefined, fetcher);
+
+      await expect(service.submit(jobId, "publish")).rejects.toThrow(/HTTP 503/);
+      expect(service.getJob(jobId)).toMatchObject({ status: "needs_manual_reconciliation", statusNote: expect.stringContaining("未能确认") });
+      await expect(service.submit(jobId, "publish")).rejects.toThrow("该草稿已提交，请勿重复操作。");
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("blocks resubmission after a transport failure until the user verifies and corrects status", async () => {
+    const database = openInMemoryDatabase();
+    try {
+      const accounts = new AccountRepository(database.connection);
+      const workspace = accounts.getOrCreateDefaultWorkspace();
+      const account = accounts.createAccount({ workspaceId: workspace.id, platform: "wechat_official", displayName: "公众号" });
+      accounts.saveCredential(account.id, "app_id", "test-app-id", testVault);
+      accounts.saveCredential(account.id, "app_secret", "test-app-secret", testVault);
+      const jobId = "5e27ec8e-82ba-4efb-9bb8-90bbce37a226";
+      const now = new Date().toISOString();
+      database.connection.prepare(`INSERT INTO wechat_publish_jobs
+        (id, workspace_id, account_id, mode, title, draft_media_id, status, created_at, updated_at)
+        VALUES (?, ?, ?, 'draft', '测试文章', 'media-id', 'draft_ready', ?, ?)`)
+        .run(jobId, workspace.id, account.id, now, now);
+      let requestCount = 0;
+      const fetcher = vi.fn(async (input: string | URL | Request) => {
+        requestCount += 1;
+        if (requestCount === 1) return new Response(JSON.stringify({ access_token: "test-token", expires_in: 7200 }), { status: 200 });
+        throw new TypeError("socket closed after request dispatch");
+      }) as unknown as typeof fetch;
+      const service = new WechatPublishingService(database.connection, accounts, testVault, undefined, undefined, fetcher);
+
+      await expect(service.submit(jobId, "publish")).rejects.toThrow("socket closed after request dispatch");
+      expect(service.getJob(jobId)).toMatchObject({ status: "needs_manual_reconciliation", statusNote: expect.stringContaining("未能确认") });
+      await expect(service.submit(jobId, "publish")).rejects.toThrow("该草稿已提交，请勿重复操作。");
+      expect(fetcher).toHaveBeenCalledTimes(2);
+
+      service.correctStatus(jobId, "failed", "已在微信公众号后台确认未发布");
+      expect(service.getJob(jobId)).toMatchObject({ status: "failed", statusSource: "manual" });
+    } finally {
+      database.close();
+    }
+  });
+});
 
 describe("Wechat article title rendering", () => {
   it("removes a matching leading level-one heading from the Wechat body", () => {

@@ -354,22 +354,27 @@ export class ContentResearchRepository {
   }
 
   addManual(projectId: string, input: { title: string; url?: string; excerpt: string; keyClaims: string[]; adoptionStatus?: "adopted" | "pending_verification"; evidence?: ResearchEvidence }): ContentResearch {
+    return this.addManualWithId(projectId, input).research;
+  }
+
+  addManualWithId(projectId: string, input: { title: string; url?: string; excerpt: string; keyClaims: string[]; adoptionStatus?: "adopted" | "pending_verification"; evidence?: ResearchEvidence }): { research: ContentResearch; sourceId: string | undefined } {
     const now = new Date().toISOString();
     const capturedAt = input.evidence?.snapshots[0]?.capturedAt;
     const retrievedAt = capturedAt && !Number.isNaN(Date.parse(capturedAt)) ? capturedAt : now;
     const url = input.url?.trim() ? normalizePublicResearchUrl(input.url) : `manual://${randomUUID()}`;
     if (!url.startsWith("manual://")) {
       const existing = this.db.prepare("SELECT 1 FROM content_research_sources WHERE project_id = ? AND url = ?")
-        .get(projectId, url);
-      if (existing) return this.get(projectId);
+        .get(projectId, url) as { id: string } | undefined;
+      if (existing) return { research: this.get(projectId), sourceId: existing.id };
     }
+    const sourceId = randomUUID();
     this.db.prepare(`INSERT INTO content_research_sources
       (id, project_id, title, url, excerpt, claims_json, provenance_json, evidence_json, adoption_history_json, adoption_status, source_type, retrieved_at, selected)
       VALUES (?, ?, ?, ?, ?, ?, '{}', ?, '[]', ?, 'public', ?, ?)`)
-      .run(randomUUID(), projectId, input.title.trim(), url, input.excerpt.trim(), JSON.stringify(input.keyClaims.map((claim) => claim.trim()).filter(Boolean)), JSON.stringify(input.evidence ?? manualEvidence(input, url, retrievedAt)), input.adoptionStatus ?? "adopted", retrievedAt, input.adoptionStatus === "pending_verification" ? 0 : 1);
+      .run(sourceId, projectId, input.title.trim(), url, input.excerpt.trim(), JSON.stringify(input.keyClaims.map((claim) => claim.trim()).filter(Boolean)), JSON.stringify(input.evidence ?? manualEvidence(input, url, retrievedAt)), input.adoptionStatus ?? "adopted", retrievedAt, input.adoptionStatus === "pending_verification" ? 0 : 1);
     this.db.prepare(`INSERT INTO content_research_plans (project_id, plan_markdown, updated_at) VALUES (?, '', ?)
       ON CONFLICT(project_id) DO UPDATE SET updated_at = excluded.updated_at`).run(projectId, now);
-    return this.completePlan(projectId);
+    return { research: this.completePlan(projectId), sourceId };
   }
 
   addExecutionObservation(projectId: string, input: {

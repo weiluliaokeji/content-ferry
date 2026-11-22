@@ -129,10 +129,21 @@ export class CTOClient {
       throw new FiftyoneCtoCredentialsError(`51CTO 返回非 JSON 响应，可能 Cookie 已过期：${text.slice(0, 200)}`);
     }
     if (parsed.status === 1 && parsed.data?.blog_id) {
-      return { status: 1, blogId: parsed.data.blog_id, url: `https://blog.51cto.com/${parsed.data.blog_id}` };
+      return {
+        status: 1,
+        blogId: parsed.data.blog_id,
+        url: buildArticleUrl(this.cookie, parsed.data.blog_id)
+      };
     }
     throw new FiftyoneCtoCredentialsError(parsed.msg || `51CTO 发布失败（status=${parsed.status ?? "未知"}）。`);
   }
+}
+
+/** 51CTO 文章页需要用户路径段；发布 Cookie 中的 uid 即作者 ID。 */
+function buildArticleUrl(cookie: string, blogId: string): string | undefined {
+  const uid = /(?:^|;)\s*uid=(\d+)(?:;|$)/i.exec(cookie)?.[1];
+  if (!uid || !/^\d+$/.test(blogId)) return undefined;
+  return `https://blog.51cto.com/u_${uid}/${blogId}`;
 }
 
 function escapeHtml(text: string): string {

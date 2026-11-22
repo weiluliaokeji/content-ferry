@@ -1,4 +1,4 @@
-import { BrowserWindow, type WebContents } from "electron";
+import { BrowserWindow, net, type WebContents } from "electron";
 import { state, type WechatBackendTarget } from "./state";
 import { createWenduWindowIcon } from "./windows";
 import { delay } from "./delay";
@@ -60,30 +60,24 @@ export function handleWechatAssistConsoleMessage(
 }
 
 export function saveObservedWechatCollections(accountId: string, names: unknown): void {
-  if (!state.runtimeDatabase || !/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(accountId) || !Array.isArray(names)) return;
+  if (!/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(accountId) || !Array.isArray(names)) return;
   const uniqueNames = [...new Set(names
     .filter((name): name is string => typeof name === "string")
     .map((name) => name.replace(/\s+/g, " ").trim())
     .filter((name) => name.length > 0 && name.length <= 80))];
   if (uniqueNames.length === 0) return;
-  try {
-    const accountExists = state.runtimeDatabase.connection.prepare("SELECT 1 FROM media_accounts WHERE id = ? AND deleted_at IS NULL")
-      .get(accountId);
-    if (!accountExists) return;
-    const now = new Date().toISOString();
-    const insert = state.runtimeDatabase.connection.prepare(`INSERT INTO wechat_collections
-      (account_id, name, wechat_collection_id, observed_at) VALUES (?, ?, NULL, ?)
-      ON CONFLICT(account_id, name) DO UPDATE SET observed_at = excluded.observed_at`);
-    const save = state.runtimeDatabase.connection.transaction((items: string[]) => {
-      for (const name of items) insert.run(accountId, name, now);
-    });
-    save(uniqueNames);
+  void net.fetch(`http://127.0.0.1:4317/api/media-accounts/${accountId}/wechat-collections`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ names: uniqueNames })
+  }).then((response) => {
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     logWechatBrowserAssist("collections-observed", { accountId, count: uniqueNames.length });
-  } catch (error) {
+  }).catch((error: unknown) => {
     logWechatBrowserAssist("collections-observation-save-failed", {
       error: error instanceof Error ? error.message : String(error)
     });
-  }
+  });
 }
 
 export async function driveWechatEditorSettings(window: BrowserWindow, target?: WechatBackendTarget): Promise<void> {

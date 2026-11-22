@@ -47,6 +47,7 @@ export function useWorkbench(params: UseWorkbenchParams) {
   const [sourcePath, setSourcePath] = useState("");
   const [sourceType, setSourceType] = useState<"vitepress" | "plain">("vitepress");
   const [sourcePreview, setSourcePreview] = useState<ContentSourcePreview>();
+  const [sourceCandidatePreview, setSourceCandidatePreview] = useState<ContentSourcePreview>();
   const [libraryPage, setLibraryPage] = useState(1);
   const [publishPendingPage, setPublishPendingPage] = useState(1);
   const [publishCompletedPage, setPublishCompletedPage] = useState(1);
@@ -198,6 +199,7 @@ export function useWorkbench(params: UseWorkbenchParams) {
   const openSource = async () => {
     setSourceModalOpen(true);
     setSourcePreview(undefined);
+    setSourceCandidatePreview(undefined);
     try {
       const source = await request<{ rootPath: string | null; sourceType?: "vitepress" | "plain" }>("/content-source");
       setSourcePath(source.rootPath ?? "");
@@ -210,16 +212,30 @@ export function useWorkbench(params: UseWorkbenchParams) {
     if (!sourcePath.trim()) { setError("请填写文章库路径。"); return; }
     setSaving(true);
     try {
-      await request<{ rootPath: string }>("/content-source", { method: "PUT", body: JSON.stringify({ rootPath: sourcePath.trim(), sourceType }) });
-      setSourcePreview(await request<ContentSourcePreview>("/content-source/preview"));
+      setSourceCandidatePreview(await request<ContentSourcePreview>("/content-source/preview-candidate", { method: "POST", body: JSON.stringify({ rootPath: sourcePath.trim(), sourceType }) }));
       setError("");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "文章库扫描失败。"); }
+    finally { setSaving(false); }
+  };
+  const connectSource = async () => {
+    if (!sourceCandidatePreview) { setError("请先预览文章库，再确认接入。"); return; }
+    setSaving(true);
+    try {
+      await request<{ rootPath: string }>("/content-source", { method: "PUT", body: JSON.stringify({ rootPath: sourcePath.trim(), sourceType }) });
+      setSourcePreview(await request<ContentSourcePreview>("/content-source/preview"));
+      setSourceCandidatePreview(undefined);
+      setError("");
+      setSourceModalOpen(false);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "文章库接入失败。"); }
     finally { setSaving(false); }
   };
   const chooseDirectory = async () => {
     if (!window.contentFerry) { setError("浏览文件夹仅在文渡桌面窗口中可用；浏览器访问时请手动粘贴绝对路径。"); return; }
     const selected = await window.contentFerry.selectDirectory();
-    if (selected) setSourcePath(selected);
+    if (selected) {
+      setSourcePath(selected);
+      setSourceCandidatePreview(undefined);
+    }
   };
   const openProjectCreator = () => {
     setProjectAccountId(accounts.length === 1 ? accounts[0].id : "");
@@ -1008,6 +1024,8 @@ export function useWorkbench(params: UseWorkbenchParams) {
     setSourceType,
     sourcePreview,
     setSourcePreview,
+    sourceCandidatePreview,
+    setSourceCandidatePreview,
     libraryPage,
     setLibraryPage,
     publishPendingPage,
@@ -1148,6 +1166,7 @@ export function useWorkbench(params: UseWorkbenchParams) {
     saveProfile,
     openSource,
     scanSource,
+    connectSource,
     chooseDirectory,
     openProjectCreator,
     closeBrief,

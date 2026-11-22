@@ -1,5 +1,5 @@
 import { FormEvent, useRef, useState } from "react";
-import { apiBase, request, streamGeneration } from "../api";
+import { apiBase, loadWechatImageMaterialData, request, streamGeneration } from "../api";
 import { isHighAiDetectionResult, markdownTitle, parseZhuqueReport, providerName, sourceAssetContextId } from "../utils";
 import { resolveArticleImageUrl } from "../markdown-preview";
 import type { AppSettingsContract, ArticleSettings, ContentDraft, ContentProject, ContentSourceArticle, ManagedSkill, MediaAccount, ModelConnection, SelectedImage, WechatMaterial, WechatPublishJob, ZhuqueReport } from "../types";
@@ -237,9 +237,11 @@ export function useWechatPublish(params: UseWechatPublishParams) {
     } catch (cause) { setError(cause instanceof Error ? cause.message : "读取微信素材库失败。"); }
     finally { setSaving(false); }
   };
-  const chooseWechatMaterial = (material: WechatMaterial) => {
+  const chooseWechatMaterial = async (material: WechatMaterial) => {
+    if (!publishAccountId) return;
+    const dataUrl = await loadWechatImageMaterialData(publishAccountId, material.mediaId);
     setPublishThumbMediaId(material.mediaId); setPublishCoverSource("");
-    setPublishCoverPreview(`${apiBase}/integrations/wechat/accounts/${publishAccountId}/materials/images/${encodeURIComponent(material.mediaId)}`);
+    setPublishCoverPreview(dataUrl);
     setPublishCoverLabel(`微信素材：${material.name || "未命名图片"}`);
   };
   const generateCover = async () => {

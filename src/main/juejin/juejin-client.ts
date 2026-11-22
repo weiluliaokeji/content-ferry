@@ -17,7 +17,8 @@ export class JuejinApiError extends Error {
   constructor(
     message: string,
     readonly errNo?: number,
-    readonly errMsg?: string
+    readonly errMsg?: string,
+    readonly outcomeUncertain = false
   ) {
     super(message);
     this.name = "JuejinApiError";
@@ -245,22 +246,22 @@ export class JuejinClient {
       });
     } catch (cause) {
       if (controller.signal.aborted) {
-        throw new JuejinApiError("请求掘金接口超时，请稍后重试。");
+        throw new JuejinApiError("请求掘金接口超时，请稍后重试。", undefined, undefined, true);
       }
-      throw new JuejinApiError(`无法连接掘金接口：${cause instanceof Error ? cause.message : "网络错误"}`);
+      throw new JuejinApiError(`无法连接掘金接口：${cause instanceof Error ? cause.message : "网络错误"}`, undefined, undefined, true);
     } finally {
       clearTimeout(timer);
     }
 
     if (!response.ok) {
-      throw new JuejinApiError(`掘金接口请求失败（HTTP ${response.status}）。`);
+      throw new JuejinApiError(`掘金接口请求失败（HTTP ${response.status}）。`, undefined, undefined, response.status >= 500);
     }
 
     let json: Record<string, unknown>;
     try {
       json = (await response.json()) as Record<string, unknown>;
     } catch {
-      throw new JuejinApiError("掘金接口返回的数据无法解析。");
+      throw new JuejinApiError("掘金接口返回的数据无法解析，请先核对平台状态。", undefined, undefined, true);
     }
 
     const errNo = Number(json.err_no ?? 0);

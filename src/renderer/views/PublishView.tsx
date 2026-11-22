@@ -143,7 +143,7 @@ export function PublishView(props: PublishViewProps) {
           if (entry.kind === "wechat") {
             const job = entry.job;
             const account = accounts.find((item) => item.id === job.accountId);
-            return <li key={job.id}><span><strong>{job.title}</strong><small>{account ? `${platformName(account.platform)} · ${account.displayName} · ` : ""}{wechatJobLabel(job)} · {new Date(job.updatedAt).toLocaleString()}</small>{job.statusNote && <small className="hint compact-hint">{job.statusNote}</small>}{job.errorMessage && <em className="error">{job.errorMessage}</em>}</span><span className="account-actions">{job.status === "draft_ready" && <><button onClick={() => void startWechatBrowserAssist(job)} disabled={saving}>在微信后台完善并发布</button><button className="secondary-button" onClick={() => void openWechatDraftBox()} disabled={saving}>微信草稿箱</button><details className="publish-more-actions"><summary>更多操作</summary><button className="text-button" onClick={() => void submitWechatJob(job, "publish")} disabled={saving}>接口普通发布</button><button className="text-button" onClick={() => void submitWechatJob(job, "mass")} disabled={saving}>接口群发所有关注者</button></details></>}{job.status === "browser_editing" && <><span className="status-badge">请在微信编辑器中确认发布</span><button onClick={() => openWechatStatusCorrection(job)}>确认结果</button><button className="secondary-button" onClick={() => void startWechatBrowserAssist(job)} disabled={saving}>打开微信核对发布</button></>}{job.status === "submitted" && <><span className="status-badge">等待微信回执</span><button className="text-button" onClick={() => openWechatStatusCorrection(job)}>校正状态</button></>}{job.status === "failed" && <><button className="secondary-button" onClick={() => void retryWechatJob(job)}>重新设置并同步</button><button className="text-button" onClick={() => openWechatStatusCorrection(job)}>校正状态</button></>}</span></li>;
+            return <li key={job.id}><span><strong>{job.title}</strong><small>{account ? `${platformName(account.platform)} · ${account.displayName} · ` : ""}{wechatJobLabel(job)} · {new Date(job.updatedAt).toLocaleString()}</small>{job.statusNote && <small className="hint compact-hint">{job.statusNote}</small>}{job.errorMessage && <em className="error">{job.errorMessage}</em>}</span><span className="account-actions">{job.status === "draft_creating" && <><span className="status-badge">正在创建微信草稿</span><button className="text-button" onClick={() => openWechatStatusCorrection(job)}>核对草稿箱状态</button></>}{job.status === "draft_ready" && <><button onClick={() => void startWechatBrowserAssist(job)} disabled={saving}>在微信后台完善并发布</button><button className="secondary-button" onClick={() => void openWechatDraftBox()} disabled={saving}>微信草稿箱</button><details className="publish-more-actions"><summary>更多操作</summary><button className="text-button" onClick={() => void submitWechatJob(job, "publish")} disabled={saving}>接口普通发布</button><button className="text-button" onClick={() => void submitWechatJob(job, "mass")} disabled={saving}>接口群发所有关注者</button></details></>}{job.status === "browser_editing" && <><span className="status-badge">请在微信编辑器中确认发布</span><button onClick={() => openWechatStatusCorrection(job)}>确认结果</button><button className="secondary-button" onClick={() => void startWechatBrowserAssist(job)} disabled={saving}>打开微信核对发布</button></>}{job.status === "submitted" && <><span className="status-badge">等待微信回执</span><button className="text-button" onClick={() => openWechatStatusCorrection(job)}>校正状态</button></>}{job.status === "needs_manual_reconciliation" && <><span className="status-badge">请先核对微信后台是否已发布</span><button className="text-button" onClick={() => openWechatStatusCorrection(job)}>核对并校正</button></>}{job.status === "failed" && <><button className="secondary-button" onClick={() => void retryWechatJob(job)}>重新设置并同步</button><button className="text-button" onClick={() => openWechatStatusCorrection(job)}>校正状态</button></>}</span></li>;
           }
           if (entry.kind === "csdn") {
             const job = entry.job;
@@ -176,7 +176,6 @@ export function PublishView(props: PublishViewProps) {
               </>}
               {job.status === "needs_manual_reconciliation" && <>
                 <button className="secondary-button" onClick={() => openCnblogsStatusCorrection(job)} disabled={cnblogsDraftSaving}>人工校正</button>
-                <button className="text-button" onClick={() => void confirmCnblogsPublish(job.id)} disabled={cnblogsDraftSaving}>重试确认公开</button>
               </>}
               {job.status === "failed" && <>
                 <button className="secondary-button" onClick={() => { const draft = cnblogsDrafts.find((d) => d.id === job.channelDraftId); if (draft) openExistingCnblogsDraft({ draft, job }); }} disabled={cnblogsDraftSaving}>重新发布</button>
@@ -202,7 +201,6 @@ export function PublishView(props: PublishViewProps) {
               </>}
               {job.status === "needs_manual_reconciliation" && <>
                 <button className="secondary-button" onClick={() => openJuejinStatusCorrection(job)} disabled={juejinDraftSaving}>人工校正</button>
-                <button className="text-button" onClick={() => void confirmJuejinPublish(job.id)} disabled={juejinDraftSaving}>重试确认公开</button>
               </>}
               {job.status === "failed" && <>
                 <button className="secondary-button" onClick={() => { const draft = juejinDrafts.find((d) => d.id === job.channelDraftId); if (draft) openExistingJuejinDraft({ draft, job }); }} disabled={juejinDraftSaving}>重新发布</button>
@@ -222,7 +220,6 @@ export function PublishView(props: PublishViewProps) {
             </>}
             {job.status === "needs_manual_reconciliation" && <>
               <button className="secondary-button" onClick={() => openFiftyoneCtoStatusCorrection(job)} disabled={fiftyoneCtoDraftSaving}>人工校正</button>
-              <button className="text-button" onClick={() => void confirmFiftyoneCtoPublish(job.id)} disabled={fiftyoneCtoDraftSaving}>重试发布</button>
             </>}
             {job.status === "failed" && <>
               <button className="secondary-button" onClick={() => { const draft = fiftyoneCtoDrafts.find((d) => d.id === job.channelDraftId); if (draft) openExistingFiftyoneCtoDraft({ draft, job }); }} disabled={fiftyoneCtoDraftSaving}>重新发布</button>

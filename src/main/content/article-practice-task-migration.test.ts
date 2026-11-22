@@ -41,7 +41,8 @@ describe("article practice task migration", () => {
       { version: ARTICLE_DRAFT_RUN_MIGRATION_VERSION },
       { version: CONTENT_BRIEF_DEPTH_PREFERENCE_MIGRATION_VERSION },
       { version: ARTICLE_RESEARCH_LINK_MIGRATION_VERSION },
-      { version: ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION }
+      { version: ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION },
+      { version: 14 }
     ]);
     first.close();
     const reopened = openDatabase(directory);
@@ -78,7 +79,7 @@ describe("article practice task migration", () => {
 
     const upgraded = openDatabase(directory);
     expect(upgraded.connection.prepare("SELECT topic FROM content_projects WHERE id = 'project'").get()).toEqual({ topic: "保留文章" });
-    expect(upgraded.connection.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: ARTICLE_DRAFT_CANDIDATE_MIGRATION_VERSION });
+    expect(upgraded.connection.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get()).toEqual({ version: 14 });
     upgraded.close();
     const backups = fs.readdirSync(path.join(directory, "backups"));
     expect(backups).toHaveLength(1);

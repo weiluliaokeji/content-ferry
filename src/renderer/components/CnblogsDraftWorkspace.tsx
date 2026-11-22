@@ -269,7 +269,7 @@ export function CnblogsDraftWorkspace({ draft, accountDisplay, saving, job, erro
   };
 
   const handleDelete = async () => {
-    if (!window.confirm("确定删除这篇博客园渠道稿吗？删除后将从头重新生成，已绑定的发布任务也会一并清除，且不可恢复。")) return;
+    if (!window.confirm("确定删除这篇博客园渠道稿吗？删除后该稿会从当前列表隐藏，可从头重新生成；关联的发布任务和事件记录会保留供追溯。")) return;
     setDeleteBusy(true);
     setDeleteError("");
     try {
@@ -537,7 +537,7 @@ export function CnblogsDraftWorkspace({ draft, accountDisplay, saving, job, erro
           {!isDraft && !job && <p className="hint">渠道稿已锁定为快照。点击顶部的「发布到博客园」会创建博客园草稿（默认不公开），确认后再正式发布。</p>}
           <div className="settings-danger-section">
             <strong>删除渠道稿</strong>
-            <small>删除后该渠道稿及已绑定的发布任务都会被清除，需从头重新生成。</small>
+            <small>删除后该渠道稿会从当前列表隐藏；关联的发布任务和事件记录会保留供追溯。</small>
             <button type="button" className="danger-button" onClick={() => void handleDelete()} disabled={deleteBusy || saving}>{deleteBusy ? "正在删除…" : "删除这篇博客园渠道稿"}</button>
             {deleteError && <p className="error editor-inline-error">{deleteError}</p>}
           </div>

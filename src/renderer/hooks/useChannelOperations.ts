@@ -166,7 +166,8 @@ export function useChannelOperations(params: UseChannelOperationsParams) {
   const [wechatJobsRefreshedAt, setWechatJobsRefreshedAt] = useState<Date>();
   const [correctingWechatJob, setCorrectingWechatJob] = useState<WechatPublishJob>();
   const [orphanedWechatJob, setOrphanedWechatJob] = useState<WechatPublishJob>();
-  const [correctedWechatStatus, setCorrectedWechatStatus] = useState<"published" | "failed" | "cancelled">("published");
+  const [correctedWechatStatus, setCorrectedWechatStatus] = useState<"draft_ready" | "published" | "failed" | "cancelled">("published");
+  const [correctedWechatDraftMediaId, setCorrectedWechatDraftMediaId] = useState("");
   const [wechatStatusReason, setWechatStatusReason] = useState("");
   const [wechatCorrectionSaving, setWechatCorrectionSaving] = useState(false);
   const [wechatCorrectionError, setWechatCorrectionError] = useState("");
@@ -512,6 +513,9 @@ export function useChannelOperations(params: UseChannelOperationsParams) {
             break;
           case "submitted":
             rows.push({ platform: "wechat_official", label: "微信公众号", statusLabel: "微信处理中", tone: "neutral", action: { kind: "enter", label: "查看进度", onClick: () => setActiveView("publish") } });
+            break;
+          case "needs_manual_reconciliation":
+            rows.push({ platform: "wechat_official", label: "微信公众号", statusLabel: "结果待核实", tone: "warning", action: { kind: "enter", label: "核对结果", onClick: () => setActiveView("publish") } });
             break;
           case "browser_editing":
             rows.push({ platform: "wechat_official", label: "微信公众号", statusLabel: "待微信后台确认", tone: "info", action: { kind: "enter", label: "查看进度", onClick: () => setActiveView("publish") } });
@@ -1272,8 +1276,10 @@ export function useChannelOperations(params: UseChannelOperationsParams) {
   };
   const openWechatStatusCorrection = (job: WechatPublishJob) => {
     setCorrectingWechatJob(job);
-    setCorrectedWechatStatus(defaultCorrectionStatus(job));
-    setWechatStatusReason("已在微信后台核实");
+    const draftRecovery = job.status === "draft_creating" || (job.status === "needs_manual_reconciliation" && !job.draftMediaId);
+    setCorrectedWechatStatus(draftRecovery ? "draft_ready" : defaultCorrectionStatus(job));
+    setCorrectedWechatDraftMediaId("");
+    setWechatStatusReason(draftRecovery ? "" : "已在微信后台核实");
     setWechatCorrectionError("");
   };
   const saveWechatStatusCorrection = async (event: FormEvent) => {
@@ -1282,16 +1288,25 @@ export function useChannelOperations(params: UseChannelOperationsParams) {
       setWechatCorrectionError("核实依据不能超过 500 个字。");
       return;
     }
-    const action = correctedWechatStatus === "published" ? "已发布" : correctedWechatStatus === "cancelled" ? "取消发布" : "发布失败";
+    const action = correctedWechatStatus === "draft_ready" ? "草稿已创建并恢复" : correctedWechatStatus === "published" ? "已发布" : correctedWechatStatus === "cancelled" ? "取消发布" : "发布失败";
+    if (correctedWechatStatus === "draft_ready" && (!correctedWechatDraftMediaId.trim() || !wechatStatusReason.trim())) {
+      setWechatCorrectionError("请输入微信后台已核实的草稿 media_id 和核实依据。");
+      return;
+    }
+    if ((correctingWechatJob.status === "draft_creating" || (correctingWechatJob.status === "needs_manual_reconciliation" && !correctingWechatJob.draftMediaId)) && !wechatStatusReason.trim()) {
+      setWechatCorrectionError("请填写已核实的草稿箱状态和核实依据。");
+      return;
+    }
     if (!window.confirm(`确定将“${correctingWechatJob.title}”人工标记为“${action}”吗？\n\n此操作只校正文渡中的记录，不会调用微信接口，也不会重新发布。`)) return;
     setWechatCorrectionSaving(true);
     try {
       await request<WechatPublishJob>(`/integrations/wechat/jobs/${correctingWechatJob.id}/status`, {
         method: "PATCH",
-        body: JSON.stringify({ status: correctedWechatStatus, reason: wechatStatusReason.trim() })
+        body: JSON.stringify({ confirmed: true, status: correctedWechatStatus, reason: wechatStatusReason.trim(), ...(correctedWechatStatus === "draft_ready" ? { draftMediaId: correctedWechatDraftMediaId.trim() } : {}) })
       });
       setCorrectingWechatJob(undefined);
       setWechatStatusReason("");
+      setCorrectedWechatDraftMediaId("");
       setWechatCorrectionError("");
       await Promise.all([loadWechatJobs(), loadProjects()]);
     } catch (cause) {
@@ -1404,6 +1419,8 @@ export function useChannelOperations(params: UseChannelOperationsParams) {
     setOrphanedWechatJob,
     correctedWechatStatus,
     setCorrectedWechatStatus,
+    correctedWechatDraftMediaId,
+    setCorrectedWechatDraftMediaId,
     wechatStatusReason,
     setWechatStatusReason,
     wechatCorrectionSaving,

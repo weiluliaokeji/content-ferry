@@ -75,6 +75,12 @@ export class AccountRepository {
     return workspace;
   }
 
+  getWorkspaceById(workspaceId: string): { id: string; displayName: string; timezone: string } | null {
+    const row = this.db.prepare("SELECT id, display_name, timezone FROM workspaces WHERE id = ?")
+      .get(workspaceId) as { id: string; display_name: string; timezone: string } | undefined;
+    return row ? { id: row.id, displayName: row.display_name, timezone: row.timezone } : null;
+  }
+
   listAccounts(workspaceId: string): MediaAccount[] {
     const rows = this.db.prepare(`
       SELECT a.id, a.workspace_id, a.platform, a.display_name, a.external_account_id, a.capability_level,
@@ -186,6 +192,13 @@ export class AccountRepository {
       VALUES (?, ?, ?, ?, ?) ON CONFLICT(account_id, credential_kind)
       DO UPDATE SET secret_id = excluded.secret_id, updated_at = excluded.updated_at`)
       .run(accountId, credentialKind, id, now, now);
+  }
+
+  listCredentialKinds(accountId: string): string[] {
+    this.requireAccount(accountId);
+    const rows = this.db.prepare("SELECT credential_kind AS credentialKind FROM account_credentials WHERE account_id = ? ORDER BY credential_kind")
+      .all(accountId) as Array<{ credentialKind: string }>;
+    return rows.map(({ credentialKind }) => credentialKind);
   }
 
   requireAccount(id: string): MediaAccount {

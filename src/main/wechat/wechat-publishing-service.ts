@@ -8,6 +8,7 @@ import { appendArticleSignature } from "../publishing/article-signature";
 import { rasterizeSvgToPng } from "../../shared/svg-rasterize";
 import { convertHighlightInline } from "../../shared/markdown-highlight";
 import { renderMermaidBlocks } from "../publishing/mermaid-markdown";
+import type { MermaidRenderer } from "../publishing/mermaid-markdown";
 import type { PublishLifecycleStatus } from "../publishing/publish-lifecycle";
 
 type FetchLike = typeof fetch;
@@ -29,7 +30,7 @@ interface WechatResponse {
 }
 
 export class WechatApiError extends Error {
-  constructor(message: string, readonly errcode?: number) {
+  constructor(message: string, readonly errcode?: number, readonly outcomeUncertain = false) {
     super(message);
     this.name = "WechatApiError";
   }
@@ -38,6 +39,7 @@ export class WechatApiError extends Error {
 export class WechatPublishingService {
   private readonly tokens = new Map<string, { value: string; expiresAt: number }>();
   private readonly tokenRequests = new Map<string, Promise<string>>();
+  private readonly activeDraftCreationJobs = new Set<string>();
 
   constructor(
     private readonly db: Database.Database,
@@ -45,8 +47,11 @@ export class WechatPublishingService {
     private readonly vault: CredentialVault,
     private readonly assets?: LocalAssetStore,
     private readonly contentSources?: ContentSourceService,
-    private readonly fetcher: FetchLike = fetch
-  ) {}
+    private readonly fetcher: FetchLike = fetch,
+    private readonly mermaidRenderer?: MermaidRenderer
+  ) {
+    this.reconcileInterruptedDraftCreations();
+  }
 
   async testConnection(accountId: string): Promise<{ connected: true; expiresAt: string }> {
     await this.getAccessToken(accountId, true);
@@ -75,50 +80,77 @@ export class WechatPublishingService {
       WHERE p.id = ?`).get(input.projectId) as { workspace_id: string; topic: string; source_relative_path: string | null; markdown: string } | undefined;
     if (!row) throw new WechatApiError("找不到已保存的正文，请先完成并保存文章。");
     if (account.workspaceId !== row.workspace_id) throw new WechatApiError("文章与公众号不属于同一个工作区。");
-
-    const sourceArticle = row.source_relative_path && this.contentSources
-      ? this.contentSources.getArticle(row.workspace_id, row.source_relative_path)
-      : undefined;
-    const articleMarkdown = appendArticleSignature(removeDuplicateLeadingTitle(sourceArticle?.markdown ?? row.markdown, row.topic), account.profile.articleSignature);
-    const prepared = await this.prepareWechatArticle(input.accountId, articleMarkdown, input.thumbMediaId, input.coverSource, async (source) => {
-      const local = parseContentFerryAsset(source);
-      if (local && this.assets) {
-        const asset = this.assets.readBytes(local.contextId, local.fileName);
-        return { ...asset, fileName: local.fileName };
-      }
-      if (sourceArticle && this.contentSources && !/^https?:\/\//i.test(source)) {
-        const asset = this.contentSources.readArticleResource(row.workspace_id, sourceArticle.relativePath, source);
-        return {
-          bytes: await readStream(asset.stream),
-          mimeType: asset.mimeType,
-          fileName: source.split(/[\\/]/).at(-1)?.split(/[?#]/, 1)[0] || "article-image.png"
-        };
-      }
-      return null;
-    });
-    const result = await this.call(input.accountId, "/cgi-bin/draft/add", {
-      articles: [{
-        title: row.topic.slice(0, 64),
-        author: input.author?.trim().slice(0, 16) || "",
-        digest: input.digest?.trim().slice(0, 120) || "",
-        content: prepared.html,
-        thumb_media_id: prepared.thumbMediaId,
-        need_open_comment: input.needOpenComment === false ? 0 : 1,
-        only_fans_can_comment: input.needOpenComment === false || !input.onlyFansCanComment ? 0 : 1
-      }]
-    });
-    if (!result.media_id) throw new WechatApiError("微信没有返回草稿 media_id。");
+    const unresolved = this.db.prepare(`SELECT id FROM wechat_publish_jobs
+      WHERE account_id = ? AND project_id = ? AND status IN ('draft_creating', 'needs_manual_reconciliation') LIMIT 1`)
+      .get(account.id, input.projectId) as { id: string } | undefined;
+    if (unresolved) throw new WechatApiError("该项目已有微信草稿创建结果待核实的任务，请先核对草稿箱并人工校正。");
 
     const now = new Date().toISOString();
     const id = randomUUID();
     this.db.transaction(() => {
       this.db.prepare(`INSERT INTO wechat_publish_jobs
         (id, workspace_id, account_id, project_id, source_relative_path, mode, title, draft_media_id, status, declare_original, enable_reward, is_ai_generated, collection_name, created_at, updated_at)
-        VALUES (?, ?, ?, ?, (SELECT source_relative_path FROM content_projects WHERE id = ?), 'draft', ?, ?, 'draft_ready', ?, ?, ?, ?, ?, ?)`)
-        .run(id, account.workspaceId, account.id, input.projectId, input.projectId, row.topic, result.media_id,
+        VALUES (?, ?, ?, ?, (SELECT source_relative_path FROM content_projects WHERE id = ?), 'draft', ?, NULL, 'draft_creating', ?, ?, ?, ?, ?, ?)`)
+        .run(id, account.workspaceId, account.id, input.projectId, input.projectId, row.topic,
           input.declareOriginal ? 1 : 0, input.enableReward ? 1 : 0, input.isAiGenerated ? 1 : 0, input.collectionName?.trim().slice(0, 80) || "", now, now);
-      insertWechatEvent(this.db, id, "", "draft_ready", "system", "创建微信公众号草稿", now);
+      insertWechatEvent(this.db, id, "", "draft_creating", "system", "正在创建微信公众号草稿", now);
     })();
+    this.activeDraftCreationJobs.add(id);
+    let draftAddDispatched = false;
+    try {
+      const sourceArticle = row.source_relative_path && this.contentSources
+        ? this.contentSources.getArticle(row.workspace_id, row.source_relative_path)
+        : undefined;
+      const articleMarkdown = appendArticleSignature(removeDuplicateLeadingTitle(sourceArticle?.markdown ?? row.markdown, row.topic), account.profile.articleSignature);
+      const prepared = await this.prepareWechatArticle(input.accountId, articleMarkdown, input.thumbMediaId, input.coverSource, async (source) => {
+        const local = parseContentFerryAsset(source);
+        if (local && this.assets) {
+          const asset = this.assets.readBytes(local.contextId, local.fileName);
+          return { ...asset, fileName: local.fileName };
+        }
+        if (sourceArticle && this.contentSources && !/^https?:\/\//i.test(source)) {
+          const asset = this.contentSources.readArticleResource(row.workspace_id, sourceArticle.relativePath, source);
+          return {
+            bytes: await readStream(asset.stream),
+            mimeType: asset.mimeType,
+            fileName: source.split(/[\\/]/).at(-1)?.split(/[?#]/, 1)[0] || "article-image.png"
+          };
+        }
+        return null;
+      });
+      draftAddDispatched = true;
+      const result = await this.call(input.accountId, "/cgi-bin/draft/add", {
+        articles: [{
+          title: row.topic.slice(0, 64),
+          author: input.author?.trim().slice(0, 16) || "",
+          digest: input.digest?.trim().slice(0, 120) || "",
+          content: prepared.html,
+          thumb_media_id: prepared.thumbMediaId,
+          need_open_comment: input.needOpenComment === false ? 0 : 1,
+          only_fans_can_comment: input.needOpenComment === false || !input.onlyFansCanComment ? 0 : 1
+        }]
+      });
+      if (!result.media_id) throw new WechatApiError("微信没有返回草稿 media_id，请先核对微信草稿箱。", undefined, true);
+      const completedAt = new Date().toISOString();
+      this.db.transaction(() => {
+        this.db.prepare(`UPDATE wechat_publish_jobs SET draft_media_id = ?, status = 'draft_ready', status_note = NULL, error_message = NULL, updated_at = ? WHERE id = ?`)
+          .run(result.media_id, completedAt, id);
+        insertWechatEvent(this.db, id, "draft_creating", "draft_ready", "system", "创建微信公众号草稿", completedAt);
+      })();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const uncertain = draftAddDispatched && (!(error instanceof WechatApiError) || error.outcomeUncertain);
+      const status = uncertain ? "needs_manual_reconciliation" : "failed";
+      const completedAt = new Date().toISOString();
+      this.db.transaction(() => {
+        this.db.prepare("UPDATE wechat_publish_jobs SET status = ?, error_message = ?, status_note = ?, updated_at = ? WHERE id = ?")
+          .run(status, uncertain ? null : reason, uncertain ? `微信草稿创建结果不确定，请先核对草稿箱：${reason}` : null, completedAt, id);
+        insertWechatEvent(this.db, id, "draft_creating", status, "system", uncertain ? `草稿创建结果不确定：${reason}` : `草稿创建失败：${reason}`, completedAt);
+      })();
+      throw error;
+    } finally {
+      this.activeDraftCreationJobs.delete(id);
+    }
     return this.requireJob(id);
   }
 
@@ -140,48 +172,84 @@ export class WechatPublishingService {
     if (account.platform !== "wechat_official") throw new WechatApiError("所选账号不是微信公众号。");
     if (!this.contentSources) throw new WechatApiError("VitePress 文章库尚未启用。");
     const article = this.contentSources.getArticle(account.workspaceId, input.relativePath);
+    const unresolved = this.db.prepare(`SELECT id FROM wechat_publish_jobs
+      WHERE account_id = ? AND source_relative_path = ? AND status IN ('draft_creating', 'needs_manual_reconciliation') LIMIT 1`)
+      .get(account.id, article.relativePath) as { id: string } | undefined;
+    if (unresolved) throw new WechatApiError("该文章已有微信草稿创建结果待核实的任务，请先核对草稿箱并人工校正。");
     const fullTitle = article.title || article.relativePath.split("/").at(-2) || "未命名文章";
-    const prepared = await this.prepareWechatArticle(input.accountId, appendArticleSignature(removeDuplicateLeadingTitle(article.markdown, fullTitle), account.profile.articleSignature), input.thumbMediaId, input.coverSource, async (source) => {
-      if (/^https?:\/\//i.test(source)) return null;
-      const asset = this.contentSources!.readArticleResource(account.workspaceId, article.relativePath, source);
-      return {
-        bytes: await readStream(asset.stream),
-        mimeType: asset.mimeType,
-        fileName: source.split(/[\\/]/).at(-1)?.split(/[?#]/, 1)[0] || "article-image.png"
-      };
-    });
     const title = fullTitle.slice(0, 64);
-    const result = await this.call(input.accountId, "/cgi-bin/draft/add", {
-      articles: [{
-        title,
-        author: input.author?.trim().slice(0, 16) || "",
-        digest: input.digest?.trim().slice(0, 120) || "",
-        content: prepared.html,
-        thumb_media_id: prepared.thumbMediaId,
-        need_open_comment: input.needOpenComment === false ? 0 : 1,
-        only_fans_can_comment: input.needOpenComment === false || !input.onlyFansCanComment ? 0 : 1
-      }]
-    });
-    if (!result.media_id) throw new WechatApiError("微信没有返回草稿 media_id。");
     const now = new Date().toISOString();
     const id = randomUUID();
     this.db.transaction(() => {
       this.db.prepare(`INSERT INTO wechat_publish_jobs
         (id, workspace_id, account_id, project_id, source_relative_path, mode, title, draft_media_id, status, declare_original, enable_reward, is_ai_generated, collection_name, created_at, updated_at)
-        VALUES (?, ?, ?, NULL, ?, 'draft', ?, ?, 'draft_ready', ?, ?, ?, ?, ?, ?)`)
-        .run(id, account.workspaceId, account.id, article.relativePath, title, result.media_id,
+        VALUES (?, ?, ?, NULL, ?, 'draft', ?, NULL, 'draft_creating', ?, ?, ?, ?, ?, ?)`)
+        .run(id, account.workspaceId, account.id, article.relativePath, title,
           input.declareOriginal ? 1 : 0, input.enableReward ? 1 : 0, input.isAiGenerated ? 1 : 0, input.collectionName?.trim().slice(0, 80) || "", now, now);
-      insertWechatEvent(this.db, id, "", "draft_ready", "system", "创建微信公众号草稿", now);
+      insertWechatEvent(this.db, id, "", "draft_creating", "system", "正在创建微信公众号草稿", now);
     })();
+    this.activeDraftCreationJobs.add(id);
+    let draftAddDispatched = false;
+    try {
+      const prepared = await this.prepareWechatArticle(input.accountId, appendArticleSignature(removeDuplicateLeadingTitle(article.markdown, fullTitle), account.profile.articleSignature), input.thumbMediaId, input.coverSource, async (source) => {
+        if (/^https?:\/\//i.test(source)) return null;
+        const asset = this.contentSources!.readArticleResource(account.workspaceId, article.relativePath, source);
+        return {
+          bytes: await readStream(asset.stream),
+          mimeType: asset.mimeType,
+          fileName: source.split(/[\\/]/).at(-1)?.split(/[?#]/, 1)[0] || "article-image.png"
+        };
+      });
+      draftAddDispatched = true;
+      const result = await this.call(input.accountId, "/cgi-bin/draft/add", {
+        articles: [{
+          title,
+          author: input.author?.trim().slice(0, 16) || "",
+          digest: input.digest?.trim().slice(0, 120) || "",
+          content: prepared.html,
+          thumb_media_id: prepared.thumbMediaId,
+          need_open_comment: input.needOpenComment === false ? 0 : 1,
+          only_fans_can_comment: input.needOpenComment === false || !input.onlyFansCanComment ? 0 : 1
+        }]
+      });
+      if (!result.media_id) throw new WechatApiError("微信没有返回草稿 media_id，请先核对微信草稿箱。", undefined, true);
+      const completedAt = new Date().toISOString();
+      this.db.transaction(() => {
+        this.db.prepare(`UPDATE wechat_publish_jobs SET draft_media_id = ?, status = 'draft_ready', status_note = NULL, error_message = NULL, updated_at = ? WHERE id = ?`)
+          .run(result.media_id, completedAt, id);
+        insertWechatEvent(this.db, id, "draft_creating", "draft_ready", "system", "创建微信公众号草稿", completedAt);
+      })();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const uncertain = draftAddDispatched && (!(error instanceof WechatApiError) || error.outcomeUncertain);
+      const status = uncertain ? "needs_manual_reconciliation" : "failed";
+      const completedAt = new Date().toISOString();
+      this.db.transaction(() => {
+        this.db.prepare("UPDATE wechat_publish_jobs SET status = ?, error_message = ?, status_note = ?, updated_at = ? WHERE id = ?")
+          .run(status, uncertain ? null : reason, uncertain ? `微信草稿创建结果不确定，请先核对草稿箱：${reason}` : null, completedAt, id);
+        insertWechatEvent(this.db, id, "draft_creating", status, "system", uncertain ? `草稿创建结果不确定：${reason}` : `草稿创建失败：${reason}`, completedAt);
+      })();
+      throw error;
+    } finally {
+      this.activeDraftCreationJobs.delete(id);
+    }
     return this.requireJob(id);
   }
 
   async submit(jobId: string, mode: PublishMode): Promise<WechatPublishJob> {
-    const job = this.requireJob(jobId);
+    let job = this.requireJob(jobId);
     if (!job.draftMediaId) throw new WechatApiError("该任务没有可提交的微信草稿。");
     if (job.status !== "draft_ready" && job.status !== "failed") {
       throw new WechatApiError("该草稿已提交，请勿重复操作。");
     }
+    const dispatchTime = new Date().toISOString();
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE wechat_publish_jobs SET status = 'needs_manual_reconciliation', error_message = NULL,
+        status_source = 'system', status_note = '微信提交请求正在处理，请勿重复提交；如客户端中断，请先核对微信后台。', updated_at = ? WHERE id = ?`)
+        .run(dispatchTime, jobId);
+      insertWechatEvent(this.db, jobId, job.status, "needs_manual_reconciliation", "system", "提交请求已发送，等待微信确认", dispatchTime);
+    })();
+    job = this.requireJob(jobId);
     try {
       const result = mode === "publish"
         ? await this.call(job.accountId, "/cgi-bin/freepublish/submit", { media_id: job.draftMediaId })
@@ -202,10 +270,13 @@ export class WechatPublishingService {
     } catch (error) {
       const now = new Date().toISOString();
       const reason = error instanceof Error ? error.message : String(error);
+      const uncertain = !(error instanceof WechatApiError) || error.outcomeUncertain;
       this.db.transaction(() => {
-        this.db.prepare("UPDATE wechat_publish_jobs SET mode = ?, status = 'failed', error_message = ?, status_source = 'system', status_note = NULL, updated_at = ? WHERE id = ?")
-          .run(mode, reason, now, jobId);
-        insertWechatEvent(this.db, jobId, job.status, "failed", "system", `微信公众号提交失败：${reason}`, now);
+        this.db.prepare("UPDATE wechat_publish_jobs SET mode = ?, status = ?, error_message = ?, status_source = 'system', status_note = ?, updated_at = ? WHERE id = ?")
+          .run(mode, uncertain ? "needs_manual_reconciliation" : "failed", uncertain ? null : reason,
+            uncertain ? `提交请求未能确认是否被微信接受：${reason}` : null, now, jobId);
+        insertWechatEvent(this.db, jobId, job.status, uncertain ? "needs_manual_reconciliation" : "failed", "system",
+          uncertain ? `微信公众号提交结果不确定：${reason}` : `微信公众号提交失败：${reason}`, now);
       })();
       throw error;
     }
@@ -267,8 +338,9 @@ export class WechatPublishingService {
 
   startBrowserAssistedPublishing(jobId: string): WechatPublishJob {
     const job = this.requireJob(jobId);
-    if (job.status !== "draft_ready" && job.status !== "browser_editing") {
-      throw new WechatApiError("只有已同步的微信草稿可以进入微信后台完善流程。");
+    const failedSubmissionWithDraft = job.status === "failed" && Boolean(job.draftMediaId);
+    if (job.status !== "draft_ready" && job.status !== "browser_editing" && !failedSubmissionWithDraft) {
+      throw new WechatApiError("只有已创建的微信草稿可以进入微信后台人工完善流程。");
     }
     const now = new Date().toISOString();
     const requestedSettings = [
@@ -293,21 +365,38 @@ export class WechatPublishingService {
     return this.requireJob(jobId);
   }
 
-  correctStatus(jobId: string, status: "published" | "failed" | "cancelled", reason: string): WechatPublishJob {
+  correctStatus(jobId: string, status: "draft_ready" | "published" | "failed" | "cancelled", reason: string, draftMediaId?: string): WechatPublishJob {
     const job = this.requireJob(jobId);
-    if (job.status !== "draft_ready" && job.status !== "browser_editing" && job.status !== "submitted" && job.status !== "failed") {
+    if (this.activeDraftCreationJobs.has(jobId)) {
+      throw new WechatApiError("微信草稿创建请求仍在当前运行时处理中。请等待请求结束后再核对，避免重复创建草稿。");
+    }
+    if (job.status !== "draft_creating" && job.status !== "draft_ready" && job.status !== "browser_editing" && job.status !== "submitted" && job.status !== "failed" && job.status !== "needs_manual_reconciliation") {
       throw new WechatApiError("只有微信草稿、等待微信回执或失败的任务可以人工校正状态。");
     }
     const normalizedReason = reason.trim();
     if (normalizedReason.length > 500) {
       throw new WechatApiError("核实依据不能超过 500 个字。");
     }
+    const recoveringDraft = status === "draft_ready";
+    const normalizedMediaId = draftMediaId?.trim();
+    if (recoveringDraft && (job.draftMediaId || !normalizedMediaId || normalizedMediaId.length > 256 || !normalizedReason)) {
+      throw new WechatApiError("恢复微信草稿需要提供已核实的草稿 media_id 和核实依据。请勿填写其他草稿的标识。");
+    }
+    if (recoveringDraft && job.status !== "draft_creating" && job.status !== "needs_manual_reconciliation") {
+      throw new WechatApiError("只有创建结果待核实且尚未关联草稿的任务可以恢复微信草稿。");
+    }
+    if (!job.draftMediaId && (job.status === "draft_creating" || job.status === "needs_manual_reconciliation") && !normalizedReason) {
+      throw new WechatApiError("校正微信草稿创建结果需要填写核实依据。");
+    }
+    if ((job.status === "draft_creating" || (job.status === "needs_manual_reconciliation" && !job.draftMediaId)) && status === "published") {
+      throw new WechatApiError("该任务尚未关联可发布的微信草稿，不能校正为已发布。");
+    }
     const now = new Date().toISOString();
     const transaction = this.db.transaction(() => {
       this.db.prepare(`UPDATE wechat_publish_jobs
-        SET status = ?, error_message = ?, status_source = 'manual', status_note = ?, updated_at = ?
+        SET status = ?, draft_media_id = COALESCE(?, draft_media_id), error_message = ?, status_source = 'manual', status_note = ?, updated_at = ?
         WHERE id = ?`)
-        .run(status, status === "failed" ? `人工确认发布失败：${normalizedReason}` : status === "cancelled" ? `人工确认取消发布：${normalizedReason}` : null, normalizedReason, now, jobId);
+        .run(status, recoveringDraft ? normalizedMediaId : null, status === "failed" ? `人工确认发布失败：${normalizedReason}` : status === "cancelled" ? `人工确认取消发布：${normalizedReason}` : null, normalizedReason, now, jobId);
       this.db.prepare(`INSERT INTO wechat_publish_job_events
         (id, job_id, previous_status, new_status, source, reason, created_at)
         VALUES (?, ?, ?, ?, 'manual', ?, ?)`)
@@ -362,6 +451,7 @@ export class WechatPublishingService {
     // 先把 mermaid 代码块渲染成图片并上传到微信图床，下游解析器把它当普通图片处理。
     const mermaidMarkdown = await renderMermaidBlocks(markdown, {
       uploadImage: (png, name) => this.uploadMultipart(accountId, "/cgi-bin/media/uploadimg", png, "image/png", name, "url"),
+      renderer: this.mermaidRenderer,
       onError: (source, error) => {
         // 渲染失败时不阻断发布：保留原始 mermaid 块，但必须把原因写进日志，
         // 否则用户只会看到公众号里一堆未转换的源码而毫无头绪。
@@ -489,6 +579,22 @@ export class WechatPublishingService {
     if (!row) throw new WechatApiError("找不到微信发布任务。");
     return mapJob(row);
   }
+
+  private reconcileInterruptedDraftCreations(): void {
+    const interrupted = this.db.prepare("SELECT id FROM wechat_publish_jobs WHERE status = 'draft_creating'")
+      .all() as Array<{ id: string }>;
+    if (interrupted.length === 0) return;
+    const now = new Date().toISOString();
+    this.db.transaction(() => {
+      for (const { id } of interrupted) {
+        this.db.prepare(`UPDATE wechat_publish_jobs
+          SET status = 'needs_manual_reconciliation', error_message = NULL,
+            status_source = 'system', status_note = '运行时在草稿创建完成前中断，请先核对微信草稿箱；确认已有草稿时可恢复原任务。', updated_at = ?
+          WHERE id = ? AND status = 'draft_creating'`).run(now, id);
+        insertWechatEvent(this.db, id, "draft_creating", "needs_manual_reconciliation", "system", "运行时重启后发现未完成的微信草稿创建，等待人工核对", now);
+      }
+    })();
+  }
 }
 
 export interface WechatPublishJob {
@@ -502,7 +608,7 @@ export interface WechatPublishJob {
   draftMediaId: string | null;
   publishId: string | null;
   messageId: string | null;
-  status: "draft_ready" | "browser_editing" | "submitted" | "published" | "failed" | "cancelled";
+  status: "draft_creating" | "draft_ready" | "browser_editing" | "submitted" | "published" | "failed" | "needs_manual_reconciliation" | "cancelled";
   errorMessage: string | null;
   statusSource: "system" | "wechat" | "browser" | "manual";
   statusNote: string | null;
@@ -541,9 +647,11 @@ function insertWechatEvent(
 
 function toWechatLifecycleStatus(status: string): PublishLifecycleStatus {
   switch (status) {
+    case "draft_creating": return "preparing";
     case "draft_ready": return "ready";
     case "browser_editing": return "waiting_user";
     case "submitted": return "submitting";
+    case "needs_manual_reconciliation": return "needs_manual_reconciliation";
     case "published": return "published";
     case "failed": return "failed";
     case "cancelled": return "cancelled";
@@ -581,7 +689,7 @@ function mapJob(row: Record<string, string | null>): WechatPublishJob {
 }
 
 function ensureWechatSuccess(response: Response, result: WechatResponse, action: string): void {
-  if (!response.ok) throw new WechatApiError(`微信接口 ${action} 请求失败（HTTP ${response.status}）。`);
+  if (!response.ok) throw new WechatApiError(`微信接口 ${action} 请求失败（HTTP ${response.status}）。`, undefined, response.status >= 500);
   if (result.errcode != null && result.errcode !== 0) {
     throw new WechatApiError(`微信接口 ${action} 失败：${result.errmsg ?? "未知错误"}（${result.errcode}）`, result.errcode);
   }

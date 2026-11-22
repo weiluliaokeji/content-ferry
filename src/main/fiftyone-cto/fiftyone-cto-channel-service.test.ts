@@ -57,7 +57,7 @@ function cosOkResponse(): Response {
   return new Response(null, { status: 204 });
 }
 
-function createFiftyoneCtoFetcher(publishBlogId = "999999", { failImageUpload = false }: { failImageUpload?: boolean } = {}): { fetcher: typeof fetch; calls: PublishCall[] } {
+function createFiftyoneCtoFetcher(publishBlogId = "999999", { failImageUpload = false, failPublishNetwork = false }: { failImageUpload?: boolean; failPublishNetwork?: boolean } = {}): { fetcher: typeof fetch; calls: PublishCall[] } {
   const calls: PublishCall[] = [];
   const fetcher = (async (input: unknown, init?: RequestInit) => {
     const url = typeof input === "string" ? input : (input as Request).url;
@@ -81,6 +81,7 @@ function createFiftyoneCtoFetcher(publishBlogId = "999999", { failImageUpload = 
     if (url === COS_URL) {
       return failImageUpload ? new Response("bad", { status: 400 }) : cosOkResponse();
     }
+    if (failPublishNetwork) throw new TypeError("socket closed after publish dispatch");
     // 发布接口：返回成功 JSON。
     return new Response(JSON.stringify({ status: 1, data: { blog_id: publishBlogId } }), {
       status: 200,
@@ -121,8 +122,8 @@ describe("FiftyoneCtoChannelService", () => {
     sourceDirectory = undefined;
   });
 
-  function setupHarness(withCookie = true) {
-    const { fetcher, calls } = createFiftyoneCtoFetcher();
+  function setupHarness(withCookie = true, fetchOptions: { failImageUpload?: boolean; failPublishNetwork?: boolean } = {}) {
+    const { fetcher, calls } = createFiftyoneCtoFetcher("999999", fetchOptions);
     database = openInMemoryDatabase();
     const accounts = new AccountRepository(database.connection);
     const workspace = accounts.getOrCreateDefaultWorkspace();
@@ -150,7 +151,7 @@ describe("FiftyoneCtoChannelService", () => {
       externalAccountId: "51cto-test"
     });
     if (withCookie) {
-      accounts.saveCredential(account.id, "fiftyone_cto_cookie", "sess=abc123", testVault);
+      accounts.saveCredential(account.id, "fiftyone_cto_cookie", "sess=abc123; uid=123", testVault);
     }
     const provider = {
       generateStructured: async () => ({
@@ -186,6 +187,18 @@ describe("FiftyoneCtoChannelService", () => {
     expect(approved.status).toBe("approved");
   });
 
+  it("locks a 51CTO submission after a dispatched request loses its response", async () => {
+    const { account, service, calls } = setupHarness(true, { failPublishNetwork: true });
+    const draft = await service.createFromSource({ accountId: account.id, relativePath: "posts/source/index.md", generationMode: "source" });
+    const approved = service.approveDraft(draft.id);
+    const job = service.createPublishJob(approved.id);
+    const result = await waitForJob(service, job.id, "needs_manual_reconciliation");
+    expect(result.statusNote).toContain("结果不确定");
+    await expect(service.confirmPublish(job.id)).rejects.toThrow(/先核对平台/);
+    expect(service.getJob(job.id).status).toBe("needs_manual_reconciliation");
+    expect(calls.filter((call) => call.url === CTOClient.PUBLISH_URL)).toHaveLength(1);
+  });
+
   it("rejects drafts containing WeChat promotion", async () => {
     const { account, service } = setupHarness();
     const draft = await service.createFromSource({ accountId: account.id, relativePath: "posts/source/index.md", generationMode: "source" });
@@ -217,7 +230,7 @@ describe("FiftyoneCtoChannelService", () => {
     expect(job.lifecycleStatus).toBe("queued");
 
     const published = await waitForJob(service, job.id, "published");
-    expect(published.remoteUrl).toBe(`https://blog.51cto.com/${"999999"}`);
+    expect(published.remoteUrl).toBe("https://blog.51cto.com/u_123/999999");
     expect(published.remoteContentId).toBe("999999");
     expect(published.lifecycleStatus).toBe("published");
     expect(published.errorMessage).toBeNull();
@@ -265,7 +278,7 @@ describe("FiftyoneCtoChannelService", () => {
     const job = service.createPublishJob(approved.id);
     const published = await waitForJob(service, job.id, "published");
 
-    expect(published.remoteUrl).toBe(`https://blog.51cto.com/${"999999"}`);
+    expect(published.remoteUrl).toBe("https://blog.51cto.com/u_123/999999");
     // 本地图片应经 getUploadSign -> getUploadConfig -> COS POST 后替换为远程 URL。
     expect(calls.some((call) => call.url === SIGN_URL)).toBe(true);
     expect(calls.some((call) => call.url === CONFIG_URL)).toBe(true);

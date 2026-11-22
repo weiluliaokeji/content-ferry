@@ -1,9 +1,8 @@
-import { renderMermaidToPng } from "../mermaid/mermaid-render";
-
 /**
  * Render a Mermaid source string to a PNG buffer. Injected by callers so tests
- * can stub rendering without spinning up a BrowserWindow. The default uses the
- * real headless-Chromium renderer.
+ * can stub rendering without spinning up a browser. Hosts provide a renderer;
+ * a host without one preserves the source block rather than importing a UI
+ * runtime or silently dropping the diagram.
  */
 export type MermaidRenderer = (source: string) => Promise<Buffer>;
 
@@ -38,7 +37,7 @@ export async function renderMermaidBlocks(
   markdown: string,
   options: MermaidPreprocessOptions
 ): Promise<string> {
-  const render = options.renderer ?? renderMermaidToPng;
+  const render = options.renderer ?? (async () => { throw new Error("当前运行时未配置 Mermaid 图片渲染能力。"); });
   const matches = [...markdown.matchAll(MERMAID_FENCE)];
   if (matches.length === 0) return markdown;
 

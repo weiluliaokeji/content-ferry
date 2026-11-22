@@ -1,6 +1,6 @@
 import dns from "node:dns";
 import net from "node:net";
-import { BrowserWindow, Menu, session, type MenuItem } from "electron";
+import type { BrowserWindow, MenuItem } from "electron";
 import type { ContentProjectRepository } from "../content/content-project-repository";
 import type { ContentSourceService } from "../content/content-source-service";
 import type { ToolExecutionContext } from "./tool-runner";
@@ -198,6 +198,7 @@ export class AwenPracticeWebCapture {
   constructor(private readonly contentSources: ContentSourceService, private readonly contentProjects: ContentProjectRepository) {}
 
   async capture(input: AwenPracticeWebCaptureInput, context: ToolExecutionContext): Promise<AwenPracticeWebCaptureResult> {
+    const { BrowserWindow, Menu, session } = await import("electron");
     if (!context.workflowId || !context.projectId) throw new Error("网页截图需要关联当前文章的实践任务。");
     const url = validatePublicWebUrl(input.url);
     if (context.target !== url.origin) throw new Error("网页授权目标与实际访问站点不一致，请让阿文重新提交该网页目标。");

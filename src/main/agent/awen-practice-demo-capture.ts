@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { BrowserWindow, session } from "electron";
+import type { BrowserWindow } from "electron";
 import type { ContentProjectRepository } from "../content/content-project-repository";
 import type { ContentSourceService } from "../content/content-source-service";
 import type { ToolExecutionContext } from "./tool-runner";
@@ -55,6 +55,7 @@ export class AwenPracticeDemoCapture {
     operationSummary?: string;
     title?: string;
   }): Promise<AwenPracticeDemoCaptureResult> {
+    const { BrowserWindow, session } = await import("electron");
     if (!context.workflowId || !context.projectId) throw new ExecutionPolicyError("本地 Demo 截图必须关联当前文章的实践任务。");
     const workflowDirectory = this.getWorkflowDirectory(context.projectId, context.workflowId);
     if (!context.target || path.resolve(context.target) !== workflowDirectory) throw new ExecutionPolicyError("Demo 截图目标与当前实践工作区不一致。");

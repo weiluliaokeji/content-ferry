@@ -47,15 +47,15 @@ export class ContentProjectRepository {
     return row ? this.map(row) : null;
   }
 
-  create(input: { workspaceId: string; targetAccountId?: string; topic: string; sourceRelativePath: string }): ContentProject {
+  create(input: { workspaceId: string; targetAccountId?: string; topic: string; sourceRelativePath?: string }): ContentProject {
     const id = randomUUID();
     const now = new Date().toISOString();
     this.db.prepare(`INSERT INTO content_projects
       (id, workspace_id, target_account_id, source_relative_path, topic, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, 'idea', ?, ?)`)
-      .run(id, input.workspaceId, input.targetAccountId ?? null, input.sourceRelativePath, input.topic, now, now);
+      .run(id, input.workspaceId, input.targetAccountId ?? null, input.sourceRelativePath ?? null, input.topic, now, now);
     return { id, workspaceId: input.workspaceId, targetAccountId: input.targetAccountId ?? null,
-      sourceRelativePath: input.sourceRelativePath, practiceProjectDirectory: null, topic: input.topic, status: "idea", createdAt: now,
+      sourceRelativePath: input.sourceRelativePath ?? null, practiceProjectDirectory: null, topic: input.topic, status: "idea", createdAt: now,
       updatedAt: now, briefReady: false, researchReady: false, outlineReady: false, outlineDraftReady: false, draftReady: false, reviewStatus: null };
   }
 
