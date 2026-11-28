@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "文渡项目架构",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "output": "docs/architecture/contentferry.html",
+    "repository": {
+      "url": "https://github.com/weiluliaokeji/content-ferry.git",
+      "provider": "github",
+      "link_mode": "web",
+      "revision": "ac797e03a9717d6826c97dc19554f2dde2b39bc0"
+    }
+  },
+  "components": [
+    { "id": "author", "type": "external", "label": "作者", "pos": [40, 180], "size": [116, 64], "sources": [{ "path": "src/renderer/App.tsx", "line": 1, "end_line": 18 }] },
+    { "id": "renderer", "type": "frontend", "label": "React 渲染界面", "sublabel": "文章编辑与工作台", "pos": [220, 180], "size": [160, 72], "sources": [{ "path": "src/renderer/main.tsx", "line": 1, "end_line": 6 }, { "path": "src/renderer/main.tsx", "line": 65, "end_line": 69 }] },
+    { "id": "preload", "type": "security", "label": "Preload 白名单桥接", "sublabel": "contextBridge · IPC", "pos": [220, 350], "size": [175, 72], "sources": [{ "path": "src/main/preload.ts", "line": 1, "end_line": 2 }, { "path": "src/main/preload.ts", "line": 48, "end_line": 68 }] },
+    { "id": "electron", "type": "backend", "label": "Electron 主进程", "sublabel": "窗口、系统能力与启动", "pos": [440, 350], "size": [180, 72], "sources": [{ "path": "src/main/index.ts", "line": 225, "end_line": 255 }, { "path": "src/main/index.ts", "line": 422, "end_line": 430 }] },
+    { "id": "api", "type": "backend", "label": "Fastify 本地 API", "sublabel": "仅监听 127.0.0.1:4317", "pos": [440, 180], "size": [180, 72], "sources": [{ "path": "src/main/server/create-server.ts", "line": 561, "end_line": 577 }] },
+    { "id": "services", "type": "backend", "label": "内容与渠道服务", "sublabel": "创作、研究、账号、发布任务", "pos": [690, 180], "size": [190, 76], "sources": [{ "path": "src/main/server/create-server.ts", "line": 153, "end_line": 171 }, { "path": "src/main/server/create-server.ts", "line": 190, "end_line": 208 }] },
+    { "id": "sqlite", "type": "database", "label": "SQLite 数据库", "sublabel": "contentferry.db · 索引与运行状态", "pos": [690, 370], "size": [195, 76], "sources": [{ "path": "src/main/db/database.ts", "line": 25, "end_line": 45 }] },
+    { "id": "markdown", "type": "database", "label": "Markdown 文章库", "sublabel": "VitePress / 普通目录", "pos": [440, 530], "size": [190, 72], "sources": [{ "path": "src/main/content/content-source-service.ts", "line": 482, "end_line": 490 }, { "path": "src/main/content/content-source-service.ts", "line": 509, "end_line": 528 }] },
+    { "id": "models", "type": "cloud", "label": "AI 模型与搜索", "sublabel": "按技能连接配置调用", "pos": [960, 70], "size": [175, 72], "sources": [{ "path": "src/main/ai/configured-model-provider.ts", "line": 99, "end_line": 104 }, { "path": "src/main/ai/configured-model-provider.ts", "line": 547, "end_line": 561 }] },
+    { "id": "wechat", "type": "external", "label": "微信公众号平台", "sublabel": "官方 API 与发布回执", "pos": [960, 270], "size": [185, 76], "sources": [{ "path": "src/main/wechat/wechat-publishing-service.ts", "line": 429, "end_line": 460 }, { "path": "src/main/wechat/wechat-callback-service.ts", "line": 22, "end_line": 45 }] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "ContentFerry 本地应用", "wraps": ["renderer", "preload", "electron", "api", "services"] }
+  ],
+  "connections": [
+    { "id": "author-to-ui", "from": "author", "to": "renderer", "label": "使用", "variant": "emphasis" },
+    { "id": "ui-to-api", "from": "renderer", "to": "api", "label": "HTTP /api", "variant": "emphasis" },
+    { "id": "ui-to-preload", "from": "renderer", "to": "preload", "label": "原生能力请求", "variant": "security" },
+    { "id": "preload-to-electron", "from": "preload", "to": "electron", "label": "受限 IPC", "variant": "security" },
+    { "id": "electron-starts-api", "from": "electron", "to": "api", "label": "启动并装配服务", "variant": "default" },
+    { "id": "api-to-services", "from": "api", "to": "services", "label": "路由到领域服务", "variant": "default" },
+    { "id": "electron-opens-db", "from": "electron", "to": "sqlite", "label": "启动时打开", "variant": "default" },
+    { "id": "services-to-db", "from": "services", "to": "sqlite", "label": "查询并持久化状态", "variant": "default" },
+    { "id": "services-to-markdown", "from": "services", "to": "markdown", "label": "读取与保存正文", "variant": "default" },
+    { "id": "services-to-models", "from": "services", "to": "models", "label": "模型 / 检索调用", "variant": "default" },
+    { "id": "services-to-wechat", "from": "services", "to": "wechat", "label": "草稿、提交与查询", "variant": "emphasis" },
+    { "id": "wechat-callback", "from": "wechat", "to": "services", "label": "签名回执更新状态", "variant": "default" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "边界", "items": ["渲染界面通过本地 HTTP API 和受限 Preload IPC 使用主进程能力。", "HTTP 服务仅绑定本机回环地址。"] },
+    { "dot": "emerald", "title": "内容与状态", "items": ["Markdown 文件是文章正文存储；SQLite 保存索引、账号和运行状态。", "公众号接口提交成功后，最终状态由回调确认或人工校正。"] }
+  ]
+}
