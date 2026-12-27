@@ -27,7 +27,7 @@ import {
 import type { AppSettings as AppSettingsContract } from "../shared/contracts";
 import { state } from "./automation/state";
 import { delay } from "./automation/delay";
-import { createMainWindow, isTrustedRendererUrl, shutdownAndExit } from "./automation/windows";
+import { createMainWindow, isTrustedRendererUrl, shutdownAndExit, WindowClosedDuringLoad } from "./automation/windows";
 import { getOrCreateZhuqueWindow, runZhuqueDetection } from "./automation/zhuque-detection";
 import { getOrCreateContentAnyWindow, runContentAnyDetection } from "./automation/content-any-detection";
 import { driveCsdnBrowserPublish, logCsdnBrowserAssist } from "./automation/csdn-automation";
@@ -270,6 +270,7 @@ async function startOrConnectSharedRuntime(dataDirectory: string): Promise<Runti
     if (response !== 0) throw new Error("你选择暂缓升级；原有内部数据未改动，文渡尚未启动。下次启动仍可重新确认。");
     allowSchemaUpgrade = true;
   }
+  const development = !app.isPackaged && Boolean(process.env.CONTENTFERRY_DEV_SERVER_URL);
   const processLogPath = path.join(dataDirectory, "logs", "runtime-process.log");
   fs.mkdirSync(path.dirname(processLogPath), { recursive: true });
   const logFd = fs.openSync(processLogPath, "a");
@@ -278,13 +279,14 @@ async function startOrConnectSharedRuntime(dataDirectory: string): Promise<Runti
       cwd: app.isPackaged ? process.resourcesPath : app.getAppPath(),
       detached: true,
       windowsHide: true,
-      stdio: ["ignore", logFd, logFd],
+      stdio: development ? ["ignore", logFd, logFd, "ipc"] : ["ignore", logFd, logFd],
       env: {
         ...process.env,
         ELECTRON_RUN_AS_NODE: "1",
         CONTENTFERRY_RUNTIME_DATA_DIRECTORY: dataDirectory,
         CONTENTFERRY_RUNTIME_SETTINGS_PATH: path.join(app.getPath("userData"), "app-settings.json"),
         CONTENTFERRY_ENABLE_LEGACY_API: "1",
+        CONTENTFERRY_DEV_RUNTIME: development ? "1" : "0",
         CONTENTFERRY_ALLOW_SCHEMA_UPGRADE: allowSchemaUpgrade ? "1" : "0",
         CONTENTFERRY_RUNTIME_PORT: "0",
         CONTENTFERRY_RUNTIME_VERSION: app.getVersion()
@@ -293,7 +295,25 @@ async function startOrConnectSharedRuntime(dataDirectory: string): Promise<Runti
     child.once("error", (error) => {
       state.runtimeInfoLogger?.({ error: error.message }, "启动文渡共享运行时进程失败");
     });
-    child.unref();
+    if (development) {
+      // Only this launch owns the pipe. Never stop a discovered Harness service.
+      // Electron may not emit "close" after explicit IPC disconnection.
+      // "exit" observes OS process termination regardless of the pipe state.
+      const exited = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        child.once("error", () => { if (!child.pid) resolve(); });
+      });
+      state.runtimeShutdown = async () => {
+        if (child.connected) child.disconnect();
+        const timer = setTimeout(() => {
+          console.warn("开发运行时未在 15 秒内关闭，终止本次启动的子进程。");
+          child.kill();
+        }, 15_000);
+        try { await exited; } finally { clearTimeout(timer); }
+      };
+    } else {
+      child.unref();
+    }
   } finally {
     fs.closeSync(logFd);
   }
@@ -396,10 +416,11 @@ async function fullBootstrap(reuseExistingWindow: boolean): Promise<void> {
     },
     (error, message) => state.runtimeInfoLogger?.({ error: error instanceof Error ? error.message : "unknown" }, message)
   );
+  const stopOwnedRuntime = state.runtimeShutdown;
   state.runtimeShutdown = async () => {
-    // The resident service outlives either client and remains available to Harness.
     if (state.runtimeClient === runtimeClient) state.runtimeClient = undefined;
     state.runtimeInfoLogger = undefined;
+    await stopOwnedRuntime?.();
   };
 
   ipcMain.handle("contentferry:select-directory", async () => {
@@ -577,6 +598,9 @@ app.whenReady().then(async () => {
     }
   }
 }).catch((error: unknown) => {
+  // Closing during loadURL/loadFile cancels navigation. A synchronous error
+  // dialog here would block the pending runtime shutdown and child exit event.
+  if (error instanceof WindowClosedDuringLoad || state.shutdownPromise) return state.shutdownPromise;
   console.error("ContentFerry failed to start", error);
   // 打包环境没有控制台，启动失败过去只表现为「窗口白闪一下就没」，用户无从排查。
   // 这里显式弹窗把原因交给用户再退出，避免同类问题再次变成"起来不来"的黑盒。

@@ -43,6 +43,18 @@ async function main(): Promise<void> {
   };
   process.once("SIGINT", () => { void close(); });
   process.once("SIGTERM", () => { void close(); });
+  if (process.env.CONTENTFERRY_DEV_RUNTIME === "1") {
+    // The pipe also closes on a watcher restart or an abrupt desktop exit.
+    // The parent may already have gone away while the database was opening.
+    const disconnected = () => {
+      void close().then(() => process.exit(0), () => {
+        console.error(JSON.stringify({ event: "dev-runtime-close-failed" }));
+        process.exit(1);
+      });
+    };
+    if (process.connected) process.once("disconnect", disconnected);
+    else disconnected();
+  }
   process.once("uncaughtException", (error) => {
     console.error(JSON.stringify({ event: "runtime-uncaught-exception", errorName: error.name, message: error.message }));
     void close().finally(() => { process.exitCode = 1; });

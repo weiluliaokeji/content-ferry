@@ -43,6 +43,8 @@ export function isTrustedRendererUrl(candidate: string): boolean {
   return checkTrustedRendererUrl(candidate, process.env.CONTENTFERRY_DEV_SERVER_URL, path.join(app.getAppPath(), "dist", "renderer", "index.html"));
 }
 
+export class WindowClosedDuringLoad extends Error {}
+
 export async function createMainWindow(): Promise<void> {
   const window = new BrowserWindow({
     title: "文渡",
@@ -102,13 +104,23 @@ export async function createMainWindow(): Promise<void> {
     if (process.platform !== "darwin") void shutdownAndExit();
   });
 
-  const devServerUrl = process.env.CONTENTFERRY_DEV_SERVER_URL;
-  if (devServerUrl) {
-    await window.loadURL(devServerUrl);
-  } else {
-    // 渲染入口一律从 app.getAppPath() 解析，不要用 __dirname 的相对层数：
-    // 本文件从 index.ts 拆出来后落点变成 dist/main/main/automation，深度与源码
-    // 不同，少写一层就会让打包版 loadFile 抛 ERR_FILE_NOT_FOUND，窗口白闪即退出。
-    await window.loadFile(path.join(app.getAppPath(), "dist", "renderer", "index.html"));
+  // Electron can reject navigation between "close" and "closed", before
+  // shutdownAndExit has run. Keep this flag local to the initial navigation.
+  let closing = false;
+  const onClose = () => { closing = true; };
+  window.once("close", onClose);
+  try {
+    const devServerUrl = process.env.CONTENTFERRY_DEV_SERVER_URL;
+    if (devServerUrl) {
+      await window.loadURL(devServerUrl);
+    } else {
+      // Resolve from the app root regardless of the compiled module depth.
+      await window.loadFile(path.join(app.getAppPath(), "dist", "renderer", "index.html"));
+    }
+  } catch (error) {
+    if (closing || window.isDestroyed()) throw new WindowClosedDuringLoad();
+    throw error;
+  } finally {
+    window.removeListener("close", onClose);
   }
 }

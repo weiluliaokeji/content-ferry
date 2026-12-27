@@ -228,10 +228,9 @@ async function main() {
       cwd: path.resolve(__dirname, '..'),
       detached: true,
       windowsHide: true,
-      stdio: ['ignore', 'ignore', 'ignore'],
-      env: runtimeEnvironment,
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      env: { ...runtimeEnvironment, CONTENTFERRY_DEV_RUNTIME: '1' },
     })
-    child.unref()
     let recoveredClient
     let recoveryError
     const recoveryDeadline = Date.now() + 25_000
@@ -259,7 +258,16 @@ async function main() {
     assert.ok((await recoveredClient.request('GET', '/api/runtime/v1/accounts')).accounts.some((item) => item.id === recoveryAccount.id), 'runtime restart should preserve shared account metadata')
     assert.equal((await recoveredClient.request('GET', `/api/runtime/v1/article?path=${encodeURIComponent(article.relativePath)}`)).markdown.trimEnd(),
       '# Electron runtime smoke article\n\nUpdated draft.', 'runtime restart should expose the last committed Markdown content')
-    console.log('Harness 与 Electron 共享运行时的账号、文章、项目、研究数据和兼容界面冒烟通过。')
+    // Dropping the development desktop's private channel must release both
+    // listeners and the ownership descriptor, even without a shutdown message.
+    const exited = new Promise(resolve => child.once('exit', resolve))
+    child.disconnect()
+    assert.equal(await Promise.race([exited, delay(10_000, 'timeout', { ref: false })]), 0,
+      'development runtime stayed alive after desktop disconnect')
+    child = undefined
+    assert.equal(fs.existsSync(path.join(dataDirectory, 'runtime-instance.json')), false)
+    await assert.rejects(fetch('http://127.0.0.1:4317/api/health'), /fetch failed/)
+    console.log('Harness 与 Electron 共享运行时及开发版退出清理冒烟通过。')
   } finally {
     if (logFd !== undefined) fs.closeSync(logFd)
     if (child?.pid) {
