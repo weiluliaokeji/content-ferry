@@ -891,10 +891,8 @@ function isTableRow(line: string): boolean {
 }
 
 function isTableDelimiter(line: string): boolean {
-  // Some Markdown sources use two dashes (`--`) in the delimiter row.  Keep
-  // the match strict enough to avoid list-item dashes (`- item`) but accept
-  // any delimiter that looks like a real table separator (`--` or more).
-  return /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/.test(line);
+  // Narrow columns may use a single dash, with optional alignment markers.
+  return /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?$/.test(line);
 }
 
 function splitTableRow(line: string): string[] {

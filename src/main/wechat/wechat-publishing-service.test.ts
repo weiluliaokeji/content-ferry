@@ -335,6 +335,31 @@ describe("Wechat horizontal-rule rendering", () => {
 });
 
 describe("Wechat table rendering", () => {
+  it.each(["| :-------- | :- | :------------------ |", "| - | - | - |", ":- | :-: | -:"])(
+    "renders single-dash table delimiters: %s",
+    (delimiter) => {
+      const html = markdownToWechatHtml([
+        "| 尺度 | 时长 | 手段 |",
+        delimiter,
+        "| 短期 | 天 | 记录 |",
+        "| 长期 | 年 | 归档 |"
+      ].join("\n"));
+      expect(html.match(/<table\b/g)).toHaveLength(1);
+      expect(html.match(/<tr>/g)).toHaveLength(3);
+      expect(html.match(/<th\b/g)).toHaveLength(3);
+      expect(html.match(/<td\b/g)).toHaveLength(6);
+      expect(html).toContain(">归档</td>");
+      expect(html).not.toContain(delimiter);
+    }
+  );
+
+  it("preserves list text and fenced table examples", () => {
+    const html = markdownToWechatHtml("甲 | 乙\n- 项目 | - 说明\n\n```md\n甲 | 乙\n- | -\n```");
+    expect(html).not.toContain("<table");
+    expect(html).toContain("项目 | - 说明");
+    expect(html).toContain("- | -");
+  });
+
   it("recognizes delimiters with only two dashes per cell", () => {
     const html = markdownToWechatHtml([
       "| 排名 | Server |",
